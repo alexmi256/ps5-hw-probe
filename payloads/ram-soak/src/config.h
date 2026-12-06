@@ -1,0 +1,67 @@
+#ifndef PS5_PROBE_RAM_SOAK_CONFIG_H
+#define PS5_PROBE_RAM_SOAK_CONFIG_H
+
+/*
+ * Configuration for the ram-soak payload.
+ *
+ * The loader passes no argv, so the payload reads a small key=value file at
+ * /data/ps5-hw-probe/ram-soak.conf. This module parses that file. It is a
+ * separate translation unit (and free of any platform header) so the host test
+ * suite can exercise it without a payload runtime.
+ *
+ * Parsing is deliberately defensive, exactly like ram-pattern's: blank lines
+ * and comments are ignored, whitespace around keys and values is tolerated, a
+ * missing file means the defaults stand, and an out-of-range value is clamped
+ * rather than trusted. A malformed line is dropped and counted.
+ */
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "soak.h" /* for soak_mode */
+
+/* Clamp bounds. A value outside these is pulled back to the boundary. */
+#define SOAK_CONFIG_SIZE_MIB_MIN 1u
+#define SOAK_CONFIG_SIZE_MIB_MAX 8192u
+#define SOAK_CONFIG_SECONDS_MIN 1u
+#define SOAK_CONFIG_SECONDS_MAX 3600u
+
+/* Defaults, applied when the file is absent or a key is missing. */
+#define SOAK_CONFIG_DEFAULT_SIZE_MIB 256u
+#define SOAK_CONFIG_DEFAULT_SECONDS 60u
+#define SOAK_CONFIG_DEFAULT_MODE SOAK_MODE_MIXED
+#define SOAK_CONFIG_DEFAULT_SEED 24242ull
+
+typedef struct {
+    size_t size_mib; /* allocation size, MiB */
+    unsigned seconds; /* run duration, s */
+    soak_mode mode;  /* sequential | random | mixed */
+    uint64_t seed;   /* PRNG and shuffle seed */
+} soak_config;
+
+/* Reset `cfg` to the defaults. */
+void soak_config_init(soak_config *cfg);
+
+/*
+ * Parse one line (without any trailing newline). Returns:
+ *
+ *   0  the line was applied, or was intentionally ignored (blank, comment,
+ *      unknown key, or a line without '=').
+ *  -1  a recognised key carried a value that is not valid for it (a
+ *      non-integer for size_mib/seconds/seed, or a mode string that is not one
+ *      of sequential|random|mixed); the field is left unchanged.
+ *
+ * size_mib and seconds are clamped to [SOAK_CONFIG_*_MIN, SOAK_CONFIG_*_MAX];
+ * the seed accepts any uint64_t.
+ */
+int soak_config_parse_line(soak_config *cfg, const char *line, size_t len);
+
+/*
+ * Load and apply `path` on top of an already-initialised `cfg`. Returns 0 on
+ * success or when the file does not exist (defaults stand), -1 when the file
+ * exists but cannot be read. A malformed line is skipped and, when `rejected`
+ * is non-NULL, counted there so the caller can report it.
+ */
+int soak_config_load(soak_config *cfg, const char *path, size_t *rejected);
+
+#endif /* PS5_PROBE_RAM_SOAK_CONFIG_H */
