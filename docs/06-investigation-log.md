@@ -220,7 +220,11 @@ those three yet, which is precisely what this repository exists to do.
    below path depth 3. A listing-based poller therefore captures nothing and
    looks like a moved directory. Verified by `RETR` on the parent (dirent blocks
    contain `PPSA38500_1796534319`) while `RETR` on any child returns `550`.
-   Any future capture must fetch a known flat path, not enumerate.
+   **Not every build behaves this way**: `ftpsrv v1.16-ng` implements `NLST`,
+   `CWD`, `MLSD` and `MLST` and lists the dumps normally, so the limitation is
+   specific to v0.22. Any future capture must fetch a known flat path or use a
+   server that can list, and must copy within seconds of the crash —
+   `tools/capture-coredumps.py` polls and copies at first sight.
 10. **Coredumps are deleted quickly, and a stale dirent block outlives them.**
     With ftpsrv v1.16-ng, `NLST /devlog/system/sce_coredumps.0` returns only
     `.` and `..`, while `RETR` of the same directory still streams a 64 KiB
