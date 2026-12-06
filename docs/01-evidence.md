@@ -148,6 +148,34 @@ Note: the config parser clamps `size_mib` to 2048, so a request for 4096 is
 silently scaled down. Deliberate (one allocation, bounded run) but worth knowing
 when reading a log.
 
+### `gpu-smoke` — the AGC path, from a payload (firmware 13.60)
+
+```
+module=libSceAgc.sprx load=ok
+module=libSceAgcDriver.sprx load=ok
+agc_init=0x00000000
+direct=allocate=0x00000000 offset=0x2000428000
+direct=map=0x00000000 address=0x20001c000
+iter=0 submit=ok value=0x53c3f41b4a94ce15
+iter=0 fence=ok elapsed_us=15503
+iter=0 readback=ok
+RESULT: PASS
+```
+
+A payload initialised AGC, allocated and mapped 1 MiB of GPU-visible direct
+memory, submitted a `WRITE_DATA` packet, fenced in 15.5 ms, and read the value
+back through the CPU mapping. The console stayed up.
+
+This is the capability the whole M3/M4 branch depended on, and it is now proven
+on the failing console rather than inferred from another project. It also means
+a GPU test needs **no title package and no shaders** — a clear/copy submission is
+a bare packet.
+
+What it does not yet prove: one submission is a smoke test. Whether the GPU
+sustains thousands of them (`gpu-soak`, #8) and whether its writes survive a
+pattern check over a large allocation (`vram-pattern`, #9) are the questions that
+bear on the crashes.
+
 ## What this means for the tests
 
 1. A fault that the OS survives must be *observed from inside*, which is why the
