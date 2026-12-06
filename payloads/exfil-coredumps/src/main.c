@@ -7,6 +7,11 @@
  * host. A payload can read them, so it copies them somewhere shallow and leaves
  * a manifest naming what it took.
  *
+ * Measured on firmware 13.60: this payload's process sees
+ * /devlog/system/sce_coredumps.0 as EMPTY (0 entries) while ftpsrv sees the
+ * dump directories there, so the copy loop finds nothing. The listing code is
+ * kept because it is the evidence for that difference.
+ *
  * Non-destructive: reads the source tree, writes only under /data/crash/.
  * Exit codes: 0 = copied at least one dump, 2 = found nothing, 1 = could not
  * open the source directory.
