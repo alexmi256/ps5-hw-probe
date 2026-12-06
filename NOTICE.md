@@ -21,3 +21,8 @@ The original is C++ and writes a hard-coded 32-bit marker (`0x43415354`).
 `WRITE_DATA` packets so the entire value lands in the marker, and replaces the
 reference's fixed 2000×1 ms poll with a deadline taken from the configuration
 (`fence_timeout_ms`).
+
+`payloads/vram-pattern` reuses the same adapted portions (the 16-byte
+submission descriptor, the `TYPE3 WRITE_DATA` packet layout, and the
+cache-flush-before-submit idiom) via `gpu-smoke`, batching many two-packet
+marker writes into bounded submissions over a large pattern-filled allocation.
