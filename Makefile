@@ -17,13 +17,18 @@ help: ## show this help
 HOST_CC     ?= cc
 HOST_CFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror
 
-check: out/test_patterns ## run host unit tests (no SDK, no console)
+check: out/test_patterns out/test_probe ## run host unit tests (no SDK, no console)
 	@./out/test_patterns
+	@./out/test_probe
 	@bash tests/host/test_tools.sh
 
 out/test_patterns: tests/host/test_patterns.c common/patterns.c common/patterns.h
 	@mkdir -p out
 	$(HOST_CC) $(HOST_CFLAGS) -o $@ tests/host/test_patterns.c common/patterns.c
+
+out/test_probe: tests/host/test_probe.c common/probe.c common/probe.h
+	@mkdir -p out
+	$(HOST_CC) $(HOST_CFLAGS) -o $@ tests/host/test_probe.c common/probe.c
 
 docker-build: ## build the reference build image
 	$(DOCKER) build -t $(IMAGE) docker/
