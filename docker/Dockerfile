@@ -13,7 +13,8 @@
 #   3. CI parity. The same image runs locally and in Actions, so "works on my
 #      machine" is not a category of failure we can have.
 #
-# Byte-identical output across compilers is NOT a goal. Newer is fine.
+# Byte-identical output across compilers is not a goal in itself, but the
+# payload's ELF layout is: see the LLVM 18 note below.
 #
 # Build:  docker build -t ps5-hw-probe-build docker/
 # Use:    docker run --rm -v "$PWD":/work ps5-hw-probe-build make -C payloads/hello
@@ -22,16 +23,23 @@ FROM debian:trixie-slim
 
 ARG DEBIAN_FRONTEND=noninteractive
 
-# `llvm` is not optional: the SDK resolves the real compiler through
-# `prospero-llvm-config --bindir`, so llvm-config must exist.
+# Toolchain. `llvm-18` is not optional even though clang alone compiles: the
+# SDK resolves the real compiler through `prospero-llvm-config --bindir`, so a
+# working `llvm-config` must be on PATH or the wrapper execs `/llvm-clang`.
 #
-# Toolchain. Deliberately the distro's current clang/lld rather than a pinned
-# version: newer is preferred unless something is explicitly known to break.
+# LLVM 18, not the newest: the SDK is validated against 18, and 19 measurably
+# changes the output (OS/ABI System V instead of FreeBSD, entry 0x64 instead of
+# 0x0). Whether the loader still accepts that is untested, and a build
+# environment should not be the variable in a hardware test.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        bash ca-certificates clang lld llvm \
+        bash ca-certificates clang-18 lld-18 llvm-18 \
         make git unzip wget file xxd binutils \
         python3 python3-pyelftools \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && ln -sf /usr/bin/clang-18 /usr/local/bin/clang \
+    && ln -sf /usr/bin/clang++-18 /usr/local/bin/clang++ \
+    && ln -sf /usr/bin/ld.lld-18 /usr/local/bin/ld.lld \
+    && ln -sf /usr/bin/llvm-config-18 /usr/local/bin/llvm-config
 
 # The payload SDK, downloaded once at image build so builds are offline-capable.
 # Override PS5_SDK_URL to pin a specific release tag for a reproducible image.
