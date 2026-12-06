@@ -19,9 +19,10 @@ binaries, no game data.
 3. **`make check` must pass.** Host tests run without a console and without the
    SDK; they are the only CI signal.
 4. **No `exit()` / `atexit`** in payload code — return from `main`.
-5. **Keep the toolchain consistent with what CI pins.** LLVM 18 is the validated
-   compiler; a newer clang builds the samples but changes payload bytes, so a
-   run that only reproduces locally is not evidence.
+5. **Build in the container for anything you report.** `make docker-build &&
+   make docker-shell` is the reference environment; a host clang is fine for
+   iteration. Byte-identical output is not required, but a result you paste into
+   an issue must say which builder produced it.
 6. **One component per binary.** Reusing `common/` is required; reusing state
    between tests is forbidden.
 

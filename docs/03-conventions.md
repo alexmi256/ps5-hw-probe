@@ -24,31 +24,74 @@ PS5_HOST=192.168.x.x tools/run.sh payloads/hello/hello.elf
 `make check` must pass before any push. It never contacts a console, so it runs
 in CI.
 
-## Development machine
+## Build environments
 
-`alex-um780` (`192.168.8.216`), EndeavourOS / Arch, kernel 7.3, user `alex`.
-Measured, not assumed:
+Two paths are supported. **The container is the reference**: if a result matters,
+it was produced there. A host build is a convenience for quick iteration.
+
+### Container (reference)
+
+```bash
+make docker-build        # builds ps5-hw-probe-build from docker/Dockerfile
+make docker-info         # prints the clang/lld/SDK versions baked in
+make docker-shell        # shell in the image, repo mounted at /work
+make docker-sample       # builds the upstream hello_world sample inside
+```
+
+Why a container when a host clang works:
+
+- **Reproducibility.** The host is EndeavourOS (rolling). clang moves 23 → 24 →
+  25 without notice and the SDK wrappers are not guaranteed to survive it. A
+  pinned base makes last month's build repeatable.
+- **Root without consequence.** The SDK's tooling wants to install things; here
+  that costs nothing on the host.
+- **CI parity.** The same image runs locally and in Actions, so a build cannot
+  differ between the two.
+
+**Byte-identical output is not a goal.** Newer compilers are preferred; the only
+requirement is that the resulting payload runs on the console, which is what the
+hardware checkpoint decides.
+
+Base image: `debian:trixie-slim`, distro `clang`/`lld` (currently 19), `make`,
+`git`, `python3-pyelftools`, plus the payload SDK unpacked to
+`/opt/ps5-payload-sdk`. Override `PS5_SDK_URL` at build time to pin a specific
+SDK release; the default tracks `releases/latest`.
+
+### Native host build
+
+Verified on the development machine (`alex-um780`, EndeavourOS/Arch, kernel 7.3,
+user `alex`):
 
 | item | state |
 |---|---|
 | `clang` / `lld` | 23.1.5 (system packages) |
-| `llvm18` / `clang18` / `lld18` | **do not exist** — absent from the official repos *and* the AUR (`pacman -Ss` and `yay -Ss` both return nothing) |
+| `llvm18` / `clang18` / `lld18` | **do not exist** — absent from the official repos *and* the AUR |
 | SDK | `~/ps5build/ps5-payload-sdk`, from the release zip |
-| `samples/hello_world` | builds clean with clang 23 → ELF64, x86-64, FreeBSD ABI, PIE |
 | docker | 29.10.1, usable by `alex` |
 | opencode | v2.4.3, server on `127.0.0.1:49374` |
+| `sudo` | needs a password, so nothing installs to `/opt` as that user |
 
-The LLVM 18 pin has no native install path on this machine, so:
+```bash
+wget -q -O /tmp/sdk.zip \
+  https://github.com/ps5-payload-dev/sdk/releases/latest/download/ps5-payload-sdk.zip
+unzip -q /tmp/sdk.zip -d ~/ps5build
+export PS5_PAYLOAD_SDK=~/ps5build/ps5-payload-sdk
+make -C "$PS5_PAYLOAD_SDK/samples/hello_world"
+```
 
-- clang 23 is the working configuration for now, and the sample builds with it.
-  Whether the resulting payload *runs* is a console question (issue #1). Byte
-  reproducibility across machines is not guaranteed with 23.
-- When exact-18 output is required — reproducing another project's artefact, or
-  bisecting something that only fails on 18 — use a container, not the AUR:
-  `ubuntu:24.04` carries `clang-18` and `lld-18` in its own repositories, so it
-  needs no third-party apt source and no source build.
+Do not attempt `yay -S llvm18`; there is no such package. If an exact-18 build is
+ever genuinely required, do it in the container rather than compiling LLVM from
+source.
 
-Do not attempt `yay -S llvm18`; there is no such package.
+### Reproducing a reported result
+
+A transcript is only useful if it names its builder. Every run records:
+
+1. the image digest (`make docker-info`) **or** `clang --version` for a host build;
+2. the SDK release used;
+3. the firmware version of the console.
+
+`tools/run.sh` writes (1) and (2) into the log header; the operator supplies (3).
 
 ## Code rules
 
