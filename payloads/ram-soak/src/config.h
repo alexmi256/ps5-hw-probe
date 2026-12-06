@@ -24,18 +24,22 @@
 #define SOAK_CONFIG_SIZE_MIB_MIN 1u
 #define SOAK_CONFIG_SIZE_MIB_MAX 8192u
 #define SOAK_CONFIG_SECONDS_MIN 1u
-#define SOAK_CONFIG_SECONDS_MAX 3600u
+#define SOAK_CONFIG_SECONDS_MAX 86400u
+#define SOAK_CONFIG_TICK_S_MIN 1u
+#define SOAK_CONFIG_TICK_S_MAX 3600u
 
 /* Defaults, applied when the file is absent or a key is missing. */
 #define SOAK_CONFIG_DEFAULT_SIZE_MIB 256u
 #define SOAK_CONFIG_DEFAULT_SECONDS 60u
 #define SOAK_CONFIG_DEFAULT_MODE SOAK_MODE_MIXED
 #define SOAK_CONFIG_DEFAULT_SEED 24242ull
+#define SOAK_CONFIG_DEFAULT_TICK_S 1u
 
 typedef struct {
     size_t size_mib; /* allocation size, MiB */
     unsigned seconds; /* run duration, s */
-    soak_mode mode;  /* sequential | random | mixed */
+    soak_mode mode;  /* sequential | random | mixed | all */
+    unsigned tick_s; /* seconds between tick records */
     uint64_t seed;   /* PRNG and shuffle seed */
 } soak_config;
 
@@ -48,10 +52,11 @@ void soak_config_init(soak_config *cfg);
  *   0  the line was applied, or was intentionally ignored (blank, comment,
  *      unknown key, or a line without '=').
  *  -1  a recognised key carried a value that is not valid for it (a
- *      non-integer for size_mib/seconds/seed, or a mode string that is not one
- *      of sequential|random|mixed); the field is left unchanged.
+ *      non-integer for size_mib/seconds/tick_s/seed, or a mode string that is
+ *      not one of sequential|random|mixed|all); the field is left unchanged.
  *
  * size_mib and seconds are clamped to [SOAK_CONFIG_*_MIN, SOAK_CONFIG_*_MAX];
+ * tick_s is clamped to [SOAK_CONFIG_TICK_S_MIN, SOAK_CONFIG_TICK_S_MAX];
  * the seed accepts any uint64_t.
  */
 int soak_config_parse_line(soak_config *cfg, const char *line, size_t len);
