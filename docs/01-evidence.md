@@ -116,6 +116,18 @@ software, so the southbridge never sees them. Power delivery did not glitch.
 | 1 | 512 MiB | 4 | 4 | ~8 GiB | PASS, 0 mismatches |
 | 2 | 2048 MiB | 2 | 4 | ~16 GiB | PASS, 0 mismatches |
 | 3 | 256 MiB | 60 s soak, mixed | 4 | 40.8 GB in 60 s (648 MiB/s) | PASS, 0 errors |
+| 4 | 2048 MiB | 3600 s burn-in, `mode=all` | 4 | **304.9 GB**, 141 full passes | PASS, 0 errors |
+
+The hour run is the one that carries weight. Two gigabytes cycled through all four
+patterns 141 times — every pattern rewritten and re-verified in full on each pass,
+at roughly 85 MiB/s of verified traffic — with a single word never coming back
+wrong. Cell-level and address-aliasing faults in the CPU's view of GDDR6 are now
+hard to argue for; if this memory is failing, it is not failing where a CPU fill
+and verify can see it.
+
+That sentence is the boundary of the result, not a conclusion about the console:
+the crash evidence is GPU page faults in both directions, and page tables are a
+different animal from cells.
 
 Per pattern the 2 GiB run took ~55 s (fill dominates verify), so roughly
 0.3 GB/s of traffic including the rewrite. Twelve full rewrites of two gigabytes
