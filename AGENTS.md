@@ -1,8 +1,4 @@
-# Agent instructions
-
-> This file is the content intended for `AGENTS.md` at the repository root. The
-> root path is protected and requires the owner's approval; until it is granted,
-> this document is the authoritative instruction set for coding agents.
+# AGENTS.md
 
 Instructions for any coding agent working in this repository. Read
 `docs/00-brief.md` and `docs/03-conventions.md` before your first change.
@@ -23,21 +19,22 @@ binaries, no game data.
 3. **`make check` must pass.** Host tests run without a console and without the
    SDK; they are the only CI signal.
 4. **No `exit()` / `atexit`** in payload code — return from `main`.
-5. **Pin the toolchain.** `clang-18` / `lld-18`. Do not bump LLVM because a newer
-   one exists; the SDK tracks 18 and newer compilers change payload bytes.
+5. **Keep the toolchain consistent with what CI pins.** LLVM 18 is the validated
+   compiler; a newer clang builds the samples but changes payload bytes, so a
+   run that only reproduces locally is not evidence.
 6. **One component per binary.** Reusing `common/` is required; reusing state
    between tests is forbidden.
 
 ## Build and test
 
 ```bash
-export PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk
+export PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk   # or ~/ps5build/ps5-payload-sdk
 make -C payloads/<name>      # build one payload
 make check                   # host unit tests (no console)
 ```
 
-If the SDK is missing, fetch the release zip and install to
-`/opt/ps5-payload-sdk`; do not vendor it into the repo.
+If the SDK is missing, fetch the release zip and install it; do not vendor it
+into the repo.
 
 ## Output contract
 

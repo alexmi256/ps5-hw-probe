@@ -24,6 +24,32 @@ PS5_HOST=192.168.x.x tools/run.sh payloads/hello/hello.elf
 `make check` must pass before any push. It never contacts a console, so it runs
 in CI.
 
+## Development machine
+
+`alex-um780` (`192.168.8.216`), EndeavourOS / Arch, kernel 7.3, user `alex`.
+Measured, not assumed:
+
+| item | state |
+|---|---|
+| `clang` / `lld` | 23.1.5 (system packages) |
+| `llvm18` / `clang18` / `lld18` | **do not exist** — absent from the official repos *and* the AUR (`pacman -Ss` and `yay -Ss` both return nothing) |
+| SDK | `~/ps5build/ps5-payload-sdk`, from the release zip |
+| `samples/hello_world` | builds clean with clang 23 → ELF64, x86-64, FreeBSD ABI, PIE |
+| docker | 29.10.1, usable by `alex` |
+| opencode | v2.4.3, server on `127.0.0.1:49374` |
+
+The LLVM 18 pin has no native install path on this machine, so:
+
+- clang 23 is the working configuration for now, and the sample builds with it.
+  Whether the resulting payload *runs* is a console question (issue #1). Byte
+  reproducibility across machines is not guaranteed with 23.
+- When exact-18 output is required — reproducing another project's artefact, or
+  bisecting something that only fails on 18 — use a container, not the AUR:
+  `ubuntu:24.04` carries `clang-18` and `lld-18` in its own repositories, so it
+  needs no third-party apt source and no source build.
+
+Do not attempt `yay -S llvm18`; there is no such package.
+
 ## Code rules
 
 - C11, no C++ for payloads. The SDK's runtime is small and exceptions/RTTI cost
