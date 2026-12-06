@@ -1,0 +1,259 @@
+/*
+ * Host tests for payloads/gpu-smoke/src/config.c.
+ *
+ * The parser decides what a run actually did (fence deadline, iteration count,
+ * marker seed), so it is pinned here before the payload ever runs: defaults, a
+ * full and a partial file, comments and whitespace, garbage values that must be
+ * rejected, and out-of-range values that must be clamped. All of it runs
+ * without a console, so it is part of `make check`.
+ */
+#define _POSIX_C_SOURCE 200809L
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "../../payloads/gpu-smoke/src/config.h"
+
+static int failures;
+
+#define CHECK(cond, ...)                                                       \
+    do {                                                                       \
+        if (!(cond)) {                                                         \
+            fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__);               \
+            fprintf(stderr, __VA_ARGS__);                                      \
+            fputc('\n', stderr);                                               \
+            failures++;                                                        \
+        }                                                                      \
+    } while (0)
+
+static void test_defaults(void)
+{
+    gpu_config cfg;
+
+    gpu_config_init(&cfg);
+    CHECK(cfg.fence_timeout_ms == 3000u, "default fence_timeout_ms %u, want 3000",
+          cfg.fence_timeout_ms);
+    CHECK(cfg.iterations == 1u, "default iterations %u, want 1", cfg.iterations);
+    CHECK(cfg.value_seed == 24242ull, "default value_seed %llu, want 24242",
+          (unsigned long long)cfg.value_seed);
+}
+
+static void test_full_file(void)
+{
+    gpu_config cfg;
+
+    gpu_config_init(&cfg);
+    CHECK(gpu_config_parse_line(&cfg, "fence_timeout_ms=5000",
+                                strlen("fence_timeout_ms=5000")) == 0,
+          "fence_timeout_ms=5000 rejected");
+    CHECK(gpu_config_parse_line(&cfg, "iterations=4",
+                                strlen("iterations=4")) == 0,
+          "iterations=4 rejected");
+    CHECK(gpu_config_parse_line(&cfg, "value_seed=999",
+                                strlen("value_seed=999")) == 0,
+          "value_seed=999 rejected");
+
+    CHECK(cfg.fence_timeout_ms == 5000u, "fence_timeout_ms %u, want 5000",
+          cfg.fence_timeout_ms);
+    CHECK(cfg.iterations == 4u, "iterations %u, want 4", cfg.iterations);
+    CHECK(cfg.value_seed == 999ull, "value_seed %llu, want 999",
+          (unsigned long long)cfg.value_seed);
+}
+
+static void test_partial_file(void)
+{
+    gpu_config cfg;
+
+    gpu_config_init(&cfg);
+    CHECK(gpu_config_parse_line(&cfg, "iterations=3",
+                                strlen("iterations=3")) == 0,
+          "iterations=3 rejected");
+    CHECK(cfg.iterations == 3u, "iterations %u, want 3", cfg.iterations);
+    CHECK(cfg.fence_timeout_ms == 3000u,
+          "fence_timeout_ms changed to %u, want default 3000",
+          cfg.fence_timeout_ms);
+    CHECK(cfg.value_seed == 24242ull, "value_seed changed to %llu, want default",
+          (unsigned long long)cfg.value_seed);
+}
+
+static void test_comments_and_whitespace(void)
+{
+    static const char *lines[] = {
+        "",
+        "   ",
+        "\t\t",
+        "# a comment",
+        "  # indented comment",
+        "; alternate comment",
+        " fence_timeout_ms = 6000  ",
+        "\titerations\t=\t2\t",
+        "value_seed = 1234",
+        "no equals sign here",
+        "unknown_key=42",
+    };
+    gpu_config cfg;
+    size_t i;
+
+    gpu_config_init(&cfg);
+    for (i = 0; i < sizeof lines / sizeof lines[0]; i++) {
+        CHECK(gpu_config_parse_line(&cfg, lines[i], strlen(lines[i])) == 0,
+              "line %zu ('%s') should be tolerated", i, lines[i]);
+    }
+
+    CHECK(cfg.fence_timeout_ms == 6000u, "fence_timeout_ms %u, want 6000",
+          cfg.fence_timeout_ms);
+    CHECK(cfg.iterations == 2u, "iterations %u, want 2", cfg.iterations);
+    CHECK(cfg.value_seed == 1234ull, "value_seed %llu, want 1234",
+          (unsigned long long)cfg.value_seed);
+}
+
+static void test_garbage_rejected(void)
+{
+    static const char *lines[] = {
+        "fence_timeout_ms=abc",
+        "fence_timeout_ms=3000x",
+        "fence_timeout_ms=",
+        "iterations=banana",
+        "iterations=-1",
+        "value_seed=",
+        "value_seed=12x3",
+        "value_seed=18446744073709551616", /* overflows uint64_t */
+    };
+    gpu_config cfg;
+    size_t i;
+
+    gpu_config_init(&cfg);
+    for (i = 0; i < sizeof lines / sizeof lines[0]; i++) {
+        CHECK(gpu_config_parse_line(&cfg, lines[i], strlen(lines[i])) == -1,
+              "garbage line '%s' should be rejected", lines[i]);
+    }
+
+    /* Rejection must leave every field untouched. */
+    CHECK(cfg.fence_timeout_ms == 3000u, "garbage changed fence_timeout_ms to %u",
+          cfg.fence_timeout_ms);
+    CHECK(cfg.iterations == 1u, "garbage changed iterations to %u",
+          cfg.iterations);
+    CHECK(cfg.value_seed == 24242ull, "garbage changed value_seed to %llu",
+          (unsigned long long)cfg.value_seed);
+}
+
+static void test_out_of_range_clamped(void)
+{
+    gpu_config cfg;
+
+    gpu_config_init(&cfg);
+    CHECK(gpu_config_parse_line(&cfg, "fence_timeout_ms=0",
+                                strlen("fence_timeout_ms=0")) == 0,
+          "fence_timeout_ms=0 rejected");
+    CHECK(cfg.fence_timeout_ms == GPU_CONFIG_FENCE_TIMEOUT_MS_MIN,
+          "fence_timeout_ms=0 clamped to %u, got %u",
+          GPU_CONFIG_FENCE_TIMEOUT_MS_MIN, cfg.fence_timeout_ms);
+
+    gpu_config_init(&cfg);
+    CHECK(gpu_config_parse_line(&cfg, "fence_timeout_ms=999999999",
+                                strlen("fence_timeout_ms=999999999")) == 0,
+          "fence_timeout_ms huge rejected");
+    CHECK(cfg.fence_timeout_ms == GPU_CONFIG_FENCE_TIMEOUT_MS_MAX,
+          "fence_timeout_ms huge clamped to %u, got %u",
+          GPU_CONFIG_FENCE_TIMEOUT_MS_MAX, cfg.fence_timeout_ms);
+
+    gpu_config_init(&cfg);
+    CHECK(gpu_config_parse_line(&cfg, "iterations=0",
+                                strlen("iterations=0")) == 0,
+          "iterations=0 rejected");
+    CHECK(cfg.iterations == GPU_CONFIG_ITERATIONS_MIN,
+          "iterations=0 clamped to %u, got %u", GPU_CONFIG_ITERATIONS_MIN,
+          cfg.iterations);
+
+    gpu_config_init(&cfg);
+    CHECK(gpu_config_parse_line(&cfg, "iterations=999999999",
+                                strlen("iterations=999999999")) == 0,
+          "iterations huge rejected");
+    CHECK(cfg.iterations == GPU_CONFIG_ITERATIONS_MAX,
+          "iterations huge clamped to %u, got %u", GPU_CONFIG_ITERATIONS_MAX,
+          cfg.iterations);
+
+    /* The seed has no range: the full uint64_t is legal, not clamped. */
+    gpu_config_init(&cfg);
+    CHECK(gpu_config_parse_line(&cfg, "value_seed=18446744073709551615",
+                                strlen("value_seed=18446744073709551615")) == 0,
+          "value_seed max rejected");
+    CHECK(cfg.value_seed == 18446744073709551615ull, "value_seed max not preserved");
+}
+
+static void test_load_missing_file(void)
+{
+    gpu_config cfg;
+    size_t rejected = 42;
+
+    gpu_config_init(&cfg);
+    CHECK(gpu_config_load(&cfg, "/tmp/no-such-gpu-smoke.conf", &rejected) == 0,
+          "missing file should load as defaults");
+    CHECK(rejected == 0u, "missing file reported %zu rejected lines", rejected);
+    CHECK(cfg.fence_timeout_ms == 3000u && cfg.iterations == 1u &&
+          cfg.value_seed == 24242ull,
+          "missing file changed a default");
+}
+
+static void test_load_file(void)
+{
+    char tmpl[] = "/tmp/gpu-smoke-config-XXXXXX";
+    const char *body =
+        "# generated by the host test\n"
+        "\n"
+        "fence_timeout_ms = 7500   \n"
+        "iterations=7\n"
+        "value_seed=4242\r\n"
+        "iterations=bogus\n";
+    int fd = mkstemp(tmpl);
+    FILE *f;
+    gpu_config cfg;
+    size_t rejected = 0;
+
+    if (fd < 0) {
+        CHECK(0, "mkstemp failed");
+        return;
+    }
+    close(fd);
+
+    f = fopen(tmpl, "w");
+    if (f == NULL) {
+        CHECK(0, "fopen %s failed", tmpl);
+        unlink(tmpl);
+        return;
+    }
+    CHECK(fputs(body, f) >= 0, "fputs to %s failed", tmpl);
+    fclose(f);
+
+    gpu_config_init(&cfg);
+    CHECK(gpu_config_load(&cfg, tmpl, &rejected) == 0, "load of %s failed", tmpl);
+    CHECK(rejected == 1u, "expected 1 rejected line, got %zu", rejected);
+    CHECK(cfg.fence_timeout_ms == 7500u, "fence_timeout_ms %u, want 7500",
+          cfg.fence_timeout_ms);
+    CHECK(cfg.iterations == 7u, "iterations %u, want 7", cfg.iterations);
+    CHECK(cfg.value_seed == 4242ull, "value_seed %llu, want 4242",
+          (unsigned long long)cfg.value_seed);
+
+    unlink(tmpl);
+}
+
+int main(void)
+{
+    test_defaults();
+    test_full_file();
+    test_partial_file();
+    test_comments_and_whitespace();
+    test_garbage_rejected();
+    test_out_of_range_clamped();
+    test_load_missing_file();
+    test_load_file();
+
+    if (failures != 0) {
+        fprintf(stderr, "%d check(s) failed\n", failures);
+        return 1;
+    }
+    printf("gpu-smoke: config parser OK\n");
+    return 0;
+}
