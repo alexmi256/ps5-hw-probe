@@ -8,14 +8,15 @@ endif
 include $(PS5_PAYLOAD_SDK)/toolchain/prospero.mk
 
 ELF := hello-log.elf
-SRC := src/main.c
+SRC := src/main.c ../../common/probe.c
+HDR := ../../common/probe.h
 
 CFLAGS := -Wall -Wextra -Werror -O2
 
 all: $(ELF)
 
-$(ELF): $(SRC)
-	$(CC) $(CFLAGS) -o $@ $^
+$(ELF): $(SRC) $(HDR)
+	$(CC) $(CFLAGS) -o $@ $(SRC)
 
 clean:
 	rm -f $(ELF)
