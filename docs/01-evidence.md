@@ -115,6 +115,7 @@ software, so the southbridge never sees them. Power delivery did not glitch.
 |---|---|---|---|---|---|
 | 1 | 512 MiB | 4 | 4 | ~8 GiB | PASS, 0 mismatches |
 | 2 | 2048 MiB | 2 | 4 | ~16 GiB | PASS, 0 mismatches |
+| 3 | 256 MiB | 60 s soak, mixed | 4 | 40.8 GB in 60 s (648 MiB/s) | PASS, 0 errors |
 
 Per pattern the 2 GiB run took ~55 s (fill dominates verify), so roughly
 0.3 GB/s of traffic including the rewrite. Twelve full rewrites of two gigabytes
