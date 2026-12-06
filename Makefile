@@ -17,13 +17,14 @@ help: ## show this help
 HOST_CC     ?= cc
 HOST_CFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror
 
-check: out/test_patterns out/test_probe out/test_ram_pattern out/test_ram_soak out/test_gpu_smoke out/test_gpu_soak ## run host unit tests (no SDK, no console)
+check: out/test_patterns out/test_probe out/test_ram_pattern out/test_ram_soak out/test_gpu_smoke out/test_gpu_soak out/test_vram_pattern ## run host unit tests (no SDK, no console)
 	@./out/test_patterns
 	@./out/test_probe
 	@./out/test_ram_pattern
 	@./out/test_ram_soak
 	@./out/test_gpu_smoke
 	@./out/test_gpu_soak
+	@./out/test_vram_pattern
 	@bash tests/host/test_tools.sh
 
 out/test_patterns: tests/host/test_patterns.c common/patterns.c common/patterns.h
@@ -45,6 +46,10 @@ out/test_ram_soak: tests/host/test_ram_soak.c payloads/ram-soak/src/soak.c paylo
 out/test_gpu_smoke: tests/host/test_gpu_smoke.c payloads/gpu-smoke/src/config.c payloads/gpu-smoke/src/config.h
 	@mkdir -p out
 	$(HOST_CC) $(HOST_CFLAGS) -o $@ tests/host/test_gpu_smoke.c payloads/gpu-smoke/src/config.c
+
+out/test_vram_pattern: tests/host/test_vram_pattern.c payloads/vram-pattern/src/vram.c payloads/vram-pattern/src/vram.h payloads/vram-pattern/src/config.c payloads/vram-pattern/src/config.h common/patterns.c common/patterns.h
+	@mkdir -p out
+	$(HOST_CC) $(HOST_CFLAGS) -o $@ tests/host/test_vram_pattern.c payloads/vram-pattern/src/vram.c payloads/vram-pattern/src/config.c common/patterns.c
 
 out/test_gpu_soak: tests/host/test_gpu_soak.c payloads/gpu-soak/src/config.c payloads/gpu-soak/src/config.h payloads/gpu-soak/src/soak.c payloads/gpu-soak/src/soak.h
 	@mkdir -p out
