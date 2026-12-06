@@ -49,6 +49,27 @@ static int copy_file(const char *from, const char *to)
     return (int)(total / 1024);
 }
 
+static void list_dir(FILE *man, const char *path)
+{
+    DIR *d = opendir(path);
+    if (d == NULL) {
+        fprintf(man, "list %s: opendir failed errno=%d\n", path, errno);
+        return;
+    }
+    int n = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.') {
+            continue;
+        }
+        if (n++ < 15) {
+            fprintf(man, "list %s: %s\n", path, e->d_name);
+        }
+    }
+    fprintf(man, "list %s: %d entries\n", path, n);
+    closedir(d);
+}
+
 int main(void)
 {
     mkdir(DST, 0777);
@@ -56,6 +77,11 @@ int main(void)
     if (man == NULL) {
         return 1;
     }
+
+    list_dir(man, "/devlog");
+    list_dir(man, "/devlog/system");
+    list_dir(man, SRC);
+    fflush(man);
 
     DIR *root = opendir(SRC);
     if (root == NULL) {
