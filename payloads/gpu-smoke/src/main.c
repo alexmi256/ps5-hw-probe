@@ -1,0 +1,350 @@
+/*
+ * gpu-smoke — the first GPU submission test.
+ *
+ * Proves that a payload can drive the GPU command processor: dlopen the AGC
+ * modules, initialise a context, allocate GPU-visible direct memory, submit a
+ * TYPE3 WRITE_DATA command that writes a known 64-bit value, and read that
+ * value back through the CPU mapping. A submission that never completes is the
+ * same ring timeout the console already produces in games, so the fence wait
+ * has a hard deadline and the payload always returns (see
+ * docs/02-architecture.md, "GPU path").
+ *
+ * The loader passes no argv, so configuration comes from
+ * /data/ps5-hw-probe/gpu-smoke.conf (see config.h): optional fence_timeout_ms,
+ * iterations and value_seed lines. Defaults stand when the file is absent or a
+ * key is missing.
+ *
+ * Non-destructive: only the direct-memory region this process allocated is
+ * written. The verdict is written by common/probe.c; this file returns from
+ * main, never exit()s.
+ *
+ * The WRITE_DATA packet layout and the 16-byte submission descriptor follow
+ * BrinooTk/castation tooling/probes/gpu_submit.cpp (GPL-3.0); see NOTICE.md.
+ */
+#define _POSIX_C_SOURCE 200809L
+
+#include <dlfcn.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+#include <time.h>
+
+#include "../../../common/probe.h"
+#include "config.h"
+
+#define CONFIG_PATH "/data/ps5-hw-probe/gpu-smoke.conf"
+#define VERSION "0.1.0"
+
+/* 1 MiB, 16 KiB alignment, matching the reference allocation. */
+#define GPU_BYTES 0x100000u
+#define GPU_ALIGNMENT 0x4000u
+
+/* The marker lives at 512 KiB so the command words (at offset 0) and the
+ * write target can never overlap. */
+#define MARKER_OFFSET 0x80000u
+
+/* Direct-memory syscalls, imported from libkernel (linked by default). */
+int sceKernelAllocateMainDirectMemory(size_t len, size_t alignment,
+                                      int memory_type, int64_t *offset);
+int sceKernelMapDirectMemory(void **address, size_t len, int prot, int flags,
+                             int64_t offset, size_t alignment);
+int sceKernelMunmap(void *address, size_t len);
+int sceKernelReleaseDirectMemory(int64_t offset, size_t len);
+
+/* AGC entry points, resolved at runtime with dlsym. */
+typedef int (*agc_init_fn)(void *state, uint32_t size);
+
+/*
+ * 16-byte submission descriptor. Byte-compatible with the reference:
+ * BrinooTk/castation tooling/probes/gpu_submit.cpp:20-21
+ *   struct Submission { void *words; uint32_t count; uint8_t flag; uint8_t pad[3]; };
+ */
+typedef struct {
+    void *words;    /* pointer to the command buffer, in uint32_t words */
+    uint32_t count; /* number of words */
+    uint8_t flag;
+    uint8_t pad[3];
+} agc_submission;
+
+typedef int (*agc_submit_fn)(agc_submission *desc);
+
+/* The value the GPU writes: a deterministic, well-mixed function of the seed
+ * and the iteration index, so a run is replayable from its own log and a fresh
+ * value per iteration cannot be masked by a stale cache line. */
+static uint64_t marker_value(uint64_t seed, uint32_t iteration)
+{
+    uint64_t x = seed + UINT64_C(0x9E3779B97F4A7C15) * (uint64_t)iteration;
+
+    x ^= x >> 30;
+    x *= UINT64_C(0xBF58476D1CE4E5B9);
+    x ^= x >> 27;
+    x *= UINT64_C(0x94D049BB133111EB);
+    x ^= x >> 31;
+    return x;
+}
+
+static uint64_t elapsed_us(const struct timespec *start,
+                           const struct timespec *end)
+{
+    long long sec = (long long)end->tv_sec - (long long)start->tv_sec;
+    long long nsec = (long long)end->tv_nsec - (long long)start->tv_nsec;
+
+    if (nsec < 0) {
+        sec--;
+        nsec += 1000000000LL;
+    }
+    return (uint64_t)(sec * 1000000LL + nsec / 1000);
+}
+
+/*
+ * Push CPU writes out to the direct-memory mapping so the GPU sees the command
+ * words and the reset marker. Follows
+ * BrinooTk/castation tooling/probes/gpu_submit.cpp:115-117.
+ */
+static void cache_flush(const void *p, size_t len)
+{
+    const unsigned char *base = p;
+    size_t at;
+
+    for (at = 0; at < len; at += 64) {
+        __asm__ volatile("clflush (%0)" : : "r"(base + at) : "memory");
+    }
+    __asm__ volatile("mfence" : : : "memory");
+}
+
+/*
+ * Poll `marker` until it equals `value` or `timeout_ms` elapses. Returns 1 on
+ * completion, 0 on timeout, and stores the elapsed time. Never blocks
+ * indefinitely: the deadline is enforced against CLOCK_MONOTONIC.
+ */
+static int wait_for_value(volatile uint64_t *marker, uint64_t value,
+                          unsigned timeout_ms, uint64_t *elapsed_out)
+{
+    const uint64_t deadline_us = (uint64_t)timeout_ms * 1000ULL;
+    const struct timespec delay = {0, 1000000}; /* 1 ms */
+    struct timespec t0;
+    uint64_t spent;
+
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (;;) {
+        struct timespec now;
+
+        if (*marker == value) {
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            spent = elapsed_us(&t0, &now);
+            if (elapsed_out != NULL) {
+                *elapsed_out = spent;
+            }
+            return 1;
+        }
+
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        spent = elapsed_us(&t0, &now);
+        if (spent >= deadline_us) {
+            if (elapsed_out != NULL) {
+                *elapsed_out = spent;
+            }
+            return 0;
+        }
+        (void)nanosleep(&delay, NULL);
+    }
+}
+
+int main(void)
+{
+    gpu_config cfg;
+    size_t rejected = 0;
+    void *agc = NULL;
+    void *driver = NULL;
+    agc_init_fn init = NULL;
+    agc_submit_fn submit = NULL;
+    uint64_t state = 0;
+    int init_rc;
+    int64_t offset = -1;
+    void *memory = NULL;
+    uint32_t *words;
+    volatile uint64_t *marker;
+    int timed_out = 0;
+    int errors = 0;
+    unsigned iter;
+
+    if (probe_open("gpu-smoke", VERSION) != 0) {
+        return 1;
+    }
+
+    gpu_config_init(&cfg);
+    if (gpu_config_load(&cfg, CONFIG_PATH, &rejected) != 0) {
+        probe_record("config=error path=%s", CONFIG_PATH);
+        return probe_result(-1, "cannot read %s", CONFIG_PATH);
+    }
+    probe_record("config=fence_timeout_ms=%u iterations=%u value_seed=%lu "
+                 "rejected=%lu",
+                 cfg.fence_timeout_ms, cfg.iterations,
+                 (unsigned long)cfg.value_seed, (unsigned long)rejected);
+
+    /* 1. Load the AGC modules and resolve the two entry points. Load by
+     * basename with RTLD_LAZY, never by absolute path with RTLD_NOW (a known
+     * hang; see docs/07-agc-spike.md). */
+    agc = dlopen("libSceAgc.sprx", RTLD_LAZY);
+    if (agc == NULL) {
+        const char *e = dlerror();
+        probe_record("module=libSceAgc.sprx load=fail error=%s",
+                     e != NULL ? e : "unknown");
+    } else {
+        probe_record("module=libSceAgc.sprx load=ok");
+    }
+
+    driver = dlopen("libSceAgcDriver.sprx", RTLD_LAZY);
+    if (driver == NULL) {
+        const char *e = dlerror();
+        probe_record("module=libSceAgcDriver.sprx load=fail error=%s",
+                     e != NULL ? e : "unknown");
+    } else {
+        probe_record("module=libSceAgcDriver.sprx load=ok");
+    }
+
+    if (agc == NULL || driver == NULL) {
+        return probe_result(-1, "AGC modules unavailable");
+    }
+
+    init = (agc_init_fn)dlsym(agc, "sceAgcInit");
+    submit = (agc_submit_fn)dlsym(driver, "sceAgcDriverSubmitDcb");
+    if (init == NULL) {
+        probe_record("dlsym=sceAgcInit result=missing");
+    }
+    if (submit == NULL) {
+        probe_record("dlsym=sceAgcDriverSubmitDcb result=missing");
+    }
+    if (init == NULL || submit == NULL) {
+        return probe_result(-1, "AGC entry points unavailable");
+    }
+
+    /* 2. Initialise AGC. Non-zero is a FAIL; the code is the record above. */
+    init_rc = init(&state, (uint32_t)sizeof state);
+    probe_record("agc_init=0x%08x", (unsigned)init_rc);
+    if (init_rc != 0) {
+        return probe_result(1, NULL);
+    }
+
+    /* 3. Allocate GPU-visible direct memory. Protection 0x33, type 0x0c. */
+    {
+        int alloc_rc = sceKernelAllocateMainDirectMemory(
+            GPU_BYTES, GPU_ALIGNMENT, 0x0c, &offset);
+        probe_record("direct=allocate=0x%08x offset=0x%llx",
+                     (unsigned)alloc_rc, (unsigned long long)offset);
+        if (alloc_rc != 0) {
+            return probe_result(-1, "direct memory allocation failed 0x%08x",
+                                (unsigned)alloc_rc);
+        }
+    }
+
+    {
+        int map_rc = sceKernelMapDirectMemory(&memory, GPU_BYTES, 0x33, 0,
+                                              offset, GPU_ALIGNMENT);
+        probe_record("direct=map=0x%08x address=0x%llx", (unsigned)map_rc,
+                     (unsigned long long)(uintptr_t)memory);
+        if (map_rc != 0 || memory == NULL) {
+            (void)sceKernelReleaseDirectMemory(offset, GPU_BYTES);
+            return probe_result(-1, "direct memory map failed 0x%08x",
+                                (unsigned)(map_rc != 0 ? map_rc : -1));
+        }
+    }
+
+    memset(memory, 0, GPU_BYTES);
+    words = (uint32_t *)memory;
+    marker = (volatile uint64_t *)((unsigned char *)memory + MARKER_OFFSET);
+
+    /* 4 + 5. For each iteration: build a WRITE_DATA packet, submit it, wait on
+     * the marker with a bounded deadline, and verify the readback. */
+    for (iter = 0; iter < cfg.iterations; iter++) {
+        const uint64_t value = marker_value(cfg.value_seed, iter);
+        const uintptr_t lo_addr = (uintptr_t)marker;
+        const uintptr_t hi_addr = lo_addr + 4u;
+        uint64_t elapsed = 0;
+        uint64_t got;
+        int submit_rc;
+        int fence_ok;
+
+        /* Reset the marker to the bitwise complement of the target value so a
+         * no-op GPU can never be mistaken for a completed write. */
+        *marker = ~value;
+
+        /*
+         * Two TYPE3 WRITE_DATA packets, one per 32-bit half of the 64-bit
+         * value. Layout follows
+         * BrinooTk/castation tooling/probes/gpu_submit.cpp:71-75, emitted
+         * twice so the full 64-bit value lands in the marker.
+         */
+        words[0] = 0xc0033700u; /* WRITE_DATA, low half */
+        words[1] = (5u << 8) | (1u << 20); /* memory dest + write confirm */
+        words[2] = (uint32_t)lo_addr;
+        words[3] = (uint32_t)(lo_addr >> 32);
+        words[4] = (uint32_t)value;
+        words[5] = 0xc0033700u; /* WRITE_DATA, high half */
+        words[6] = (5u << 8) | (1u << 20);
+        words[7] = (uint32_t)hi_addr;
+        words[8] = (uint32_t)(hi_addr >> 32);
+        words[9] = (uint32_t)(value >> 32);
+        words[10] = 0xc0011000u; /* NOP */
+        words[11] = 0;
+
+        cache_flush(memory, GPU_BYTES);
+
+        {
+            agc_submission desc;
+            desc.words = words;
+            desc.count = 12;
+            desc.flag = 0;
+            desc.pad[0] = 0;
+            desc.pad[1] = 0;
+            desc.pad[2] = 0;
+            submit_rc = submit(&desc);
+        }
+
+        if (submit_rc != 0) {
+            errors++;
+            probe_record("iter=%u submit=error code=0x%08x value=0x%llx",
+                         iter, (unsigned)submit_rc,
+                         (unsigned long long)value);
+            continue;
+        }
+        probe_record("iter=%u submit=ok value=0x%llx", iter,
+                     (unsigned long long)value);
+
+        fence_ok = wait_for_value(marker, value, cfg.fence_timeout_ms,
+                                  &elapsed);
+        if (!fence_ok) {
+            errors++;
+            timed_out = 1;
+            got = *marker;
+            probe_record("iter=%u fence=timeout elapsed_us=%llu", iter,
+                         (unsigned long long)elapsed);
+            probe_record("iter=%u readback=timeout got=0x%llx", iter,
+                         (unsigned long long)got);
+            continue;
+        }
+        probe_record("iter=%u fence=ok elapsed_us=%llu", iter,
+                     (unsigned long long)elapsed);
+
+        got = *marker;
+        if (got != value) {
+            errors++;
+            probe_record("iter=%u readback=mismatch got=0x%llx "
+                         "expected=0x%llx",
+                         iter, (unsigned long long)got,
+                         (unsigned long long)value);
+        } else {
+            probe_record("iter=%u readback=ok", iter);
+        }
+    }
+
+    /* Only release the mapping when the GPU is known idle: a fence timeout
+     * means a submission may still be in flight (docs/07-agc-spike.md §6). On
+     * timeout the process returns and lets the kernel reclaim the region. */
+    if (!timed_out) {
+        (void)sceKernelMunmap(memory, GPU_BYTES);
+        (void)sceKernelReleaseDirectMemory(offset, GPU_BYTES);
+    }
+
+    return probe_result(errors, NULL);
+}
