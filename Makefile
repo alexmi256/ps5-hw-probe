@@ -22,7 +22,9 @@ docker-info: ## print the compilers and SDK inside the image
 docker-shell: ## interactive shell in the image with the repo mounted
 	$(DOCKER) run --rm -it $(MOUNT) $(IMAGE) bash
 
-docker-sample: ## build the upstream hello_world sample inside the image
+docker-sample: ## build the upstream hello_world sample and copy it to ./out
+	@mkdir -p out
 	$(DOCKER) run --rm $(MOUNT) $(IMAGE) \
-		sh -c 'make -C $$PS5_PAYLOAD_SDK/samples/hello_world && \
-		       file $$PS5_PAYLOAD_SDK/samples/hello_world/hello_world.elf'
+		sh -c 'make -C $$PS5_PAYLOAD_SDK/samples/hello_world >/dev/null && \
+		       cp $$PS5_PAYLOAD_SDK/samples/hello_world/hello_world.elf /work/out/ && \
+		       readelf -h /work/out/hello_world.elf | grep -E "OS/ABI|Entry"'

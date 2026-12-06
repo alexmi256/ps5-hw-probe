@@ -79,9 +79,22 @@ export PS5_PAYLOAD_SDK=~/ps5build/ps5-payload-sdk
 make -C "$PS5_PAYLOAD_SDK/samples/hello_world"
 ```
 
-Do not attempt `yay -S llvm18`; there is no such package. If an exact-18 build is
-ever genuinely required, do it in the container rather than compiling LLVM from
-source.
+Do not attempt `yay -S llvm18`; there is no such package.
+
+**The host build produces a different ELF than the container, and the container is
+right.** Measured on the same SDK and source:
+
+| builder | OS/ABI | entry point |
+|---|---|---|
+| host, clang 23.1.5 | `UNIX - FreeBSD` | `0x0` |
+| container, clang 18.1.8 | `UNIX - System V` | `0x64` |
+| published `ftpsrv-ps5.elf` v0.22 (known to run) | `UNIX - System V` | `0x7c98` |
+
+clang 23 does not honour the SDK's `--target=x86_64-sie-ps5` the way 18 does, so
+the host build silently produces a payload that does not look like any published
+one. It compiles, and that is exactly the trap: **a host build is for iteration,
+never for evidence.** Pin the container, or a hardware result will be measuring
+the compiler.
 
 ### Reproducing a reported result
 

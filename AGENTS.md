@@ -20,9 +20,10 @@ binaries, no game data.
    SDK; they are the only CI signal.
 4. **No `exit()` / `atexit`** in payload code — return from `main`.
 5. **Build in the container for anything you report.** `make docker-build &&
-   make docker-shell` is the reference environment; a host clang is fine for
-   iteration. Byte-identical output is not required, but a result you paste into
-   an issue must say which builder produced it.
+   make docker-shell` is the reference environment. A host build with clang 23
+   produces a different ELF (OS/ABI FreeBSD, entry 0x0) than both the container
+   and published payloads (System V, non-zero entry), so host output is for
+   iteration only. Every result pasted into an issue names its builder.
 6. **One component per binary.** Reusing `common/` is required; reusing state
    between tests is forbidden.
 
