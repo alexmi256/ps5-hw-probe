@@ -28,6 +28,12 @@
  * main, never exit()s. On a fence timeout the mapping is deliberately not
  * released, because the GPU may still hold the region.
  *
+ * GPU lifecycle safety (issue #24): a busy marker written before sceAgcInit
+ * and cleared only after a clean teardown; an init watchdog that _exit(3)s if
+ * sceAgcInit blocks past init_timeout_ms (the one place _exit is allowed, since
+ * main is wedged); and an allocation ladder that degrades instead of failing on
+ * one size. See common/gpu-lifecycle.c and docs/02-architecture.md, "GPU path".
+ *
  * The WRITE_DATA packet layout and the 16-byte submission descriptor follow
  * BrinooTk/castation tooling/probes/gpu_submit.cpp (GPL-3.0) via gpu-smoke;
  * see NOTICE.md.
@@ -41,6 +47,8 @@
 #include <string.h>
 #include <time.h>
 
+#include "../../../common/gpu-lifecycle.h"
+#include "../../../common/gpu.h"
 #include "../../../common/probe.h"
 #include "config.h"
 #include "soak.h"
@@ -48,17 +56,19 @@
 #define CONFIG_PATH "/data/ps5-hw-probe/gpu-soak.conf"
 #define VERSION "0.1.0"
 
-/* 1 MiB, 16 KiB alignment, matching the reference allocation. */
-#define GPU_BYTES 0x100000u
+/* 1 MiB, 16 KiB alignment, matching the reference allocation. The allocation
+ * ladder requests GPU_MIB; 1 MiB is below the 4 MiB floor, so it is a single
+ * step and the region stays exactly GPU_BYTES. */
+#define GPU_MIB 1u
+#define GPU_BYTES (GPU_MIB * 1024u * 1024u)
 #define GPU_ALIGNMENT 0x4000u
 
 /* The marker lives at 512 KiB so the command words (at offset 0) and the
  * write target can never overlap. */
 #define MARKER_OFFSET 0x80000u
 
-/* Direct-memory syscalls, imported from libkernel (linked by default). */
-int sceKernelAllocateMainDirectMemory(size_t len, size_t alignment,
-                                      int memory_type, int64_t *offset);
+/* Direct-memory syscalls, imported from libkernel (linked by default).
+ * sceKernelAllocateMainDirectMemory is declared in common/gpu-lifecycle.h. */
 int sceKernelMapDirectMemory(void **address, size_t len, int prot, int flags,
                              int64_t offset, size_t alignment);
 int sceKernelMunmap(void *address, size_t len);
@@ -273,10 +283,18 @@ int main(void)
     }
     probe_record("config=seconds=%u iterations=%lu seed=%lu "
                  "fence_timeout_ms=%u verify_every=%u max_timeouts=%u "
-                 "rejected=%lu",
+                 "init_timeout_ms=%u rejected=%lu",
                  cfg.seconds, (unsigned long)cfg.iterations,
                  (unsigned long)cfg.seed, cfg.fence_timeout_ms,
-                 cfg.verify_every, cfg.max_timeouts, (unsigned long)rejected);
+                 cfg.verify_every, cfg.max_timeouts, cfg.init_timeout_ms,
+                 (unsigned long)rejected);
+
+    /* Precondition: refuse if a previous run wedged and failed to clear the
+     * busy marker. Checked before any AGC module is loaded. */
+    if (gpu_marker_present()) {
+        return probe_result(-1,
+                            "graphics stack previously wedged; reboot the console");
+    }
 
     /* 1. Load the AGC modules and resolve the two entry points. Load by
      * basename with RTLD_LAZY, never by absolute path with RTLD_NOW (a known
@@ -315,23 +333,48 @@ int main(void)
         return probe_result(-1, "AGC entry points unavailable");
     }
 
-    /* 2. Initialise AGC. Non-zero is a FAIL; the code is the record above. */
+    /* 2. Claim the GPU, then initialise AGC under a watchdog. The marker is
+     * written before the first AGC call (sceAgcInit) and cleared only after a
+     * clean teardown; if this process hangs or wedges, the marker stays and the
+     * next run refuses (docs/02-architecture.md, "GPU path"). */
+    if (gpu_marker_write() != 0) {
+        probe_record("gpu-busy=write-failed");
+    } else {
+        probe_record("gpu-busy=set");
+    }
+
+    if (gpu_watchdog_arm(cfg.init_timeout_ms) != 0) {
+        probe_record("watchdog=arm-failed");
+    } else {
+        probe_record("watchdog=armed timeout_ms=%u", cfg.init_timeout_ms);
+    }
     init_rc = init(&state, (uint32_t)sizeof state);
+    gpu_watchdog_disarm();
     probe_record("agc_init=0x%08x", (unsigned)init_rc);
     if (init_rc != 0) {
+        /* Init was refused, not wedged: nothing was initialised, so there is
+         * nothing to tear down. Clear the marker and fail. */
+        (void)gpu_marker_clear();
+        probe_record("gpu-busy=cleared");
         return probe_result(1, NULL);
     }
 
-    /* 3. Allocate GPU-visible direct memory. Protection 0x33, type 0x0c. */
+    /* 3. Allocate GPU-visible direct memory through the allocation ladder.
+     * Protection 0x33, type 0x0c. GPU_MIB (1 MiB) is below the 4 MiB floor, so
+     * this is a single step, but it still records and degrades like any other. */
     {
-        int alloc_rc = sceKernelAllocateMainDirectMemory(
-            GPU_BYTES, GPU_ALIGNMENT, 0x0c, &offset);
-        probe_record("direct=allocate=0x%08x offset=0x%llx",
-                     (unsigned)alloc_rc, (unsigned long long)offset);
-        if (alloc_rc != 0) {
-            return probe_result(-1, "direct memory allocation failed 0x%08x",
-                                (unsigned)alloc_rc);
+        gpu_alloc alloc;
+
+        if (gpu_alloc_ladder(GPU_MIB, GPU_ALIGNMENT, 0x0c, &alloc) != 0) {
+            /* Nothing was submitted yet, so the GPU is idle: tear down and
+             * clear the marker before refusing. */
+            gpu_teardown_and_clear(agc, driver);
+            return probe_result(-1, "direct memory allocation refused");
         }
+        offset = alloc.offset;
+        probe_record("direct=allocate=ok size_mib=%lu offset=0x%llx",
+                     (unsigned long)alloc.size_mib,
+                     (unsigned long long)offset);
     }
 
     {
@@ -341,6 +384,7 @@ int main(void)
                      (unsigned long long)(uintptr_t)memory);
         if (map_rc != 0 || memory == NULL) {
             (void)sceKernelReleaseDirectMemory(offset, GPU_BYTES);
+            gpu_teardown_and_clear(agc, driver);
             return probe_result(-1, "direct memory map failed 0x%08x",
                                 (unsigned)(map_rc != 0 ? map_rc : -1));
         }
@@ -370,6 +414,7 @@ int main(void)
         /* Unreachable in practice: config clamps seconds to >= 1. */
         (void)sceKernelMunmap(memory, GPU_BYTES);
         (void)sceKernelReleaseDirectMemory(offset, GPU_BYTES);
+        gpu_teardown_and_clear(agc, driver);
         return probe_result(-1, "invalid soak bounds");
     }
 
@@ -387,12 +432,17 @@ int main(void)
                      (unsigned long)subs_per_s);
     }
 
-    /* Only release the mapping when the GPU is known idle: any fence timeout
-     * means a submission may still be in flight (docs/07-agc-spike.md §6). On
-     * timeout the process returns and lets the kernel reclaim the region. */
+    /* Tear AGC down, release the mapping, and clear the marker only when the
+     * GPU is known idle: any fence timeout means a submission may still be in
+     * flight (docs/07-agc-spike.md §6), so the stack may be wedged. On timeout
+     * the process returns, releases nothing, and leaves the marker for the next
+     * run to refuse on until the console is rebooted. */
     if (result.timeouts == 0) {
         (void)sceKernelMunmap(memory, GPU_BYTES);
         (void)sceKernelReleaseDirectMemory(offset, GPU_BYTES);
+        gpu_teardown_and_clear(agc, driver);
+    } else {
+        probe_record("gpu-busy=kept reason=fence-timeout");
     }
 
     {

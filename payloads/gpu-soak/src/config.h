@@ -29,6 +29,8 @@
 #define GPU_SOAK_CONFIG_VERIFY_EVERY_MAX 1000000u
 #define GPU_SOAK_CONFIG_MAX_TIMEOUTS_MIN 1u
 #define GPU_SOAK_CONFIG_MAX_TIMEOUTS_MAX 1000u
+#define GPU_SOAK_CONFIG_INIT_TIMEOUT_MS_MIN 1u
+#define GPU_SOAK_CONFIG_INIT_TIMEOUT_MS_MAX 60000u
 
 /* Defaults, applied when the file is absent or a key is missing. */
 #define GPU_SOAK_CONFIG_DEFAULT_SECONDS 30u
@@ -37,6 +39,7 @@
 #define GPU_SOAK_CONFIG_DEFAULT_FENCE_TIMEOUT_MS 2000u
 #define GPU_SOAK_CONFIG_DEFAULT_VERIFY_EVERY 100u
 #define GPU_SOAK_CONFIG_DEFAULT_MAX_TIMEOUTS 3u
+#define GPU_SOAK_CONFIG_DEFAULT_INIT_TIMEOUT_MS 5000u
 
 typedef struct {
     unsigned seconds;      /* time-bounded duration, s */
@@ -45,6 +48,7 @@ typedef struct {
     unsigned fence_timeout_ms; /* per-iteration fence poll deadline, ms */
     unsigned verify_every; /* verify the readback every N iterations */
     unsigned max_timeouts; /* stop entirely after this many fence timeouts */
+    unsigned init_timeout_ms; /* AGC init watchdog deadline, ms */
 } gpu_soak_config;
 
 /* Reset `cfg` to the defaults. */
@@ -65,7 +69,9 @@ void gpu_soak_config_init(gpu_soak_config *cfg);
  * GPU_SOAK_CONFIG_FENCE_TIMEOUT_MS_MAX]; verify_every is clamped to
  * [GPU_SOAK_CONFIG_VERIFY_EVERY_MIN, GPU_SOAK_CONFIG_VERIFY_EVERY_MAX];
  * max_timeouts is clamped to [GPU_SOAK_CONFIG_MAX_TIMEOUTS_MIN,
- * GPU_SOAK_CONFIG_MAX_TIMEOUTS_MAX]; seed accepts any uint64_t.
+ * GPU_SOAK_CONFIG_MAX_TIMEOUTS_MAX]; init_timeout_ms is clamped to
+ * [GPU_SOAK_CONFIG_INIT_TIMEOUT_MS_MIN, GPU_SOAK_CONFIG_INIT_TIMEOUT_MS_MAX];
+ * seed accepts any uint64_t.
  */
 int gpu_soak_config_parse_line(gpu_soak_config *cfg, const char *line,
                                size_t len);

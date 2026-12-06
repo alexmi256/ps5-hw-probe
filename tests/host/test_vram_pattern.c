@@ -266,6 +266,8 @@ static void test_config_defaults(void)
           (unsigned long long)cfg.seed);
     CHECK(cfg.fence_timeout_ms == 5000u, "default fence_timeout_ms %u, want 5000",
           cfg.fence_timeout_ms);
+    CHECK(cfg.init_timeout_ms == 5000u, "default init_timeout_ms %u, want 5000",
+          cfg.init_timeout_ms);
 }
 
 static void test_config_parse(void)
@@ -282,12 +284,17 @@ static void test_config_parse(void)
     CHECK(vram_config_parse_line(&cfg, "fence_timeout_ms=2000",
                                  strlen("fence_timeout_ms=2000")) == 0,
           "fence_timeout_ms=2000 rejected");
+    CHECK(vram_config_parse_line(&cfg, "init_timeout_ms=7500",
+                                 strlen("init_timeout_ms=7500")) == 0,
+          "init_timeout_ms=7500 rejected");
 
     CHECK(cfg.size_mib == 128u, "size_mib %zu, want 128", cfg.size_mib);
     CHECK(cfg.markers == 4096u, "markers %u, want 4096", cfg.markers);
     CHECK(cfg.seed == 999ull, "seed %llu, want 999", (unsigned long long)cfg.seed);
     CHECK(cfg.fence_timeout_ms == 2000u, "fence_timeout_ms %u, want 2000",
           cfg.fence_timeout_ms);
+    CHECK(cfg.init_timeout_ms == 7500u, "init_timeout_ms %u, want 7500",
+          cfg.init_timeout_ms);
 }
 
 static void test_config_clamp_and_reject(void)
@@ -313,6 +320,20 @@ static void test_config_clamp_and_reject(void)
     CHECK(vram_config_parse_line(&cfg, "markers=999999", strlen("markers=999999")) == 0,
           "markers huge rejected");
     CHECK(cfg.markers == VRAM_CONFIG_MARKERS_MAX, "markers huge not clamped to max");
+
+    vram_config_init(&cfg);
+    CHECK(vram_config_parse_line(&cfg, "init_timeout_ms=0",
+                                 strlen("init_timeout_ms=0")) == 0,
+          "init_timeout_ms=0 rejected");
+    CHECK(cfg.init_timeout_ms == VRAM_CONFIG_INIT_TIMEOUT_MS_MIN,
+          "init_timeout_ms=0 not clamped to min");
+
+    vram_config_init(&cfg);
+    CHECK(vram_config_parse_line(&cfg, "init_timeout_ms=999999",
+                                 strlen("init_timeout_ms=999999")) == 0,
+          "init_timeout_ms huge rejected");
+    CHECK(cfg.init_timeout_ms == VRAM_CONFIG_INIT_TIMEOUT_MS_MAX,
+          "init_timeout_ms huge not clamped to max");
 
     vram_config_init(&cfg);
     CHECK(vram_config_parse_line(&cfg, "size_mib=abc", strlen("size_mib=abc")) == -1,

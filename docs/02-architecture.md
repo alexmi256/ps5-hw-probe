@@ -105,6 +105,52 @@ Shader compilation is a real dependency: the public `amdllpc` build must support
 `-gfxip=10.1.3`. Until that is in place `gpu-smoke` can only do clears and
 copies, which is still enough to exercise submission and completion.
 
+### One GPU payload per boot, and the machinery that enforces it
+
+The graphics stack is not safe to re-drive within one boot. Measured on firmware
+13.60 (console 192.168.8.170), repeated GPU payload runs wedged the stack: four
+processes died at one address (the AGC compositor, an `eboot.bin`, two system
+processes), direct-memory allocation began returning `0x80020023`, and a later
+`vram-pattern` run hung after writing only its config line — before any AGC
+record. A single-shot run (one init, one submit, clean exit) had been fine. So
+every GPU payload now treats the graphics stack as a one-shot-per-boot resource
+and proves, before it runs, that it is not already wedged.
+
+Three pieces implement that contract (`common/gpu.c`, `common/gpu-lifecycle.c`):
+
+1. **Busy marker.** The payload writes `/data/ps5-hw-probe/gpu-busy` before its
+   first AGC call (`sceAgcInit`) and removes it only after a clean teardown. If
+   the process hangs — init wedged, or a fence that never returns — the marker
+   is left behind, and the next run reads it and refuses with
+   `RESULT: SKIP graphics stack previously wedged; reboot the console` before it
+   touches AGC. On a fence timeout the process also leaves the marker, because a
+   submission may still be in flight and the stack is plausibly wedged.
+2. **Init watchdog.** `sceAgcInit` can block, and a blocked init is precisely
+   the wedge that must not hang the loader. Before calling it, the payload arms
+   a timer (`init_timeout_ms`, default 5000); if init has not returned, a
+   `SIGALRM` handler writes `RESULT: SKIP AGC init stalled` through
+   `common/probe.c` and terminates with `_exit(3)` — the one place `_exit` is
+   allowed, because `main` is wedged and cannot return. The SDK does not expose
+   pthread (`libpthread.a` is an empty archive), so the watchdog is a
+   `setitimer`/signal handler rather than a thread.
+3. **Allocation ladder.** Direct-memory allocation degrades instead of failing:
+   the payload requests `size_mib` and then descends (requested, then halves,
+   down to 4 MiB) until `sceKernelAllocateMainDirectMemory` succeeds, recording
+   `alloc size_mib=<n> rc=<code>` for every attempt. It refuses with
+   `RESULT: SKIP` only if even 4 MiB is refused.
+
+**Teardown.** After using AGC, and only once the GPU is known idle, the payload
+resolves whichever of `sceAgcShutdown`, `sceAgcDriverShutdown` and
+`sceAgcDriverClose` exist and calls them in reverse order of init, recording
+`teardown=<symbol>=<rc>` for each — or `teardown=none-available` when none of
+them exists, so a run that could not tear down is never silently reported as
+clean.
+
+The upshot for an operator: **run one GPU payload, read its verdict, then reboot
+before running another.** A payload that returns normally has cleared the
+marker; a payload that hangs has left it, and the console needs a power cycle
+before the next attempt.
+
 ## Output channel (measured on firmware 13.60)
 
 Payload stdout does **not** reach the loader socket:

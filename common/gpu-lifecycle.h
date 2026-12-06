@@ -1,0 +1,69 @@
+#ifndef PS5_PROBE_GPU_LIFECYCLE_H
+#define PS5_PROBE_GPU_LIFECYCLE_H
+
+/*
+ * Platform-specific GPU lifecycle helpers shared by vram-pattern and gpu-soak:
+ * the AGC-init watchdog and the AGC teardown. These need the console's signal,
+ * dlopen and direct-memory facilities, so they are NOT compiled into the host
+ * test suite — the host-testable parts (the ladder and the busy marker) live in
+ * gpu.{h,c}.
+ */
+
+#include <stddef.h>
+#include <stdint.h>
+
+/* Direct-memory syscall, imported from libkernel (linked by default). */
+int sceKernelAllocateMainDirectMemory(size_t len, size_t alignment,
+                                      int memory_type, int64_t *offset);
+
+typedef struct {
+    int64_t offset;   /* allocation offset, valid on success */
+    size_t size_mib;  /* the ladder step that succeeded */
+    size_t bytes;     /* size_mib * 1 MiB */
+} gpu_alloc;
+
+/*
+ * Allocate GPU-visible direct memory, descending from `requested_mib` (halving
+ * down to 4 MiB) until sceKernelAllocateMainDirectMemory succeeds. Records
+ * "alloc size_mib=<n> rc=<code>" for every attempt. On success fills `*out`
+ * and returns 0; returns -1 when even the smallest step is refused (the caller
+ * then emits RESULT: SKIP).
+ */
+int gpu_alloc_ladder(size_t requested_mib, size_t alignment, int memory_type,
+                     gpu_alloc *out);
+
+/*
+ * Arm the AGC-init watchdog. If sceAgcInit has not returned within
+ * `timeout_ms`, a SIGALRM handler writes "RESULT: SKIP AGC init stalled"
+ * through common/probe.c and terminates the process with _exit(3). Returns 0
+ * on success, -1 if the timer could not be armed (the caller records that and
+ * proceeds without a watchdog rather than aborting the run).
+ */
+int gpu_watchdog_arm(unsigned timeout_ms);
+
+/*
+ * Disarm the watchdog after sceAgcInit returns. This also marks init as done,
+ * so a SIGALRM that was already pending when init returned is a harmless no-op
+ * rather than a spurious kill.
+ */
+void gpu_watchdog_disarm(void);
+
+/*
+ * Tear AGC down in reverse order of init: sceAgcShutdown (undoes sceAgcInit),
+ * then sceAgcDriverShutdown, then sceAgcDriverClose. Each symbol is resolved
+ * with dlsym and, when present, called and recorded as "teardown=<sym>=<rc>".
+ * If none of the three exists, records "teardown=none-available" explicitly.
+ * Returns the number of teardown symbols found. Only call this once the GPU is
+ * known idle (no fence timeout).
+ */
+int gpu_teardown(void *agc, void *driver);
+
+/*
+ * Convenience for any normal exit after a successful sceAgcInit where the run
+ * cannot continue (allocation/map/selection failures): tears AGC down and
+ * clears the busy marker, so the next run is not refused. Only call when the
+ * GPU is known idle — never on a fence timeout.
+ */
+void gpu_teardown_and_clear(void *agc, void *driver);
+
+#endif /* PS5_PROBE_GPU_LIFECYCLE_H */

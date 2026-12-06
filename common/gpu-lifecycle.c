@@ -1,0 +1,138 @@
+/*
+ * Platform-specific GPU lifecycle: the AGC-init watchdog and the teardown.
+ * See gpu-lifecycle.h for the contract.
+ *
+ * The watchdog is signal-based because the SDK does not expose pthread: its
+ * libpthread.a is an empty archive and pthread_create is only an undefined
+ * reference in libc.a's C11-thread support. FreeBSD's own thread primitives
+ * (thr_new/thr_create) would need a hand-built ucontext and stack, so an
+ * setitimer(ITIMER_REAL)/SIGALRM handler is the least-fragile fallback. The
+ * handler is safe because it runs while main() is wedged inside sceAgcInit and
+ * therefore not inside the probe logger: the write-through-probe.c verdict is
+ * the only stdio user at that instant.
+ */
+#define _POSIX_C_SOURCE 200809L
+
+#include "gpu-lifecycle.h"
+
+#include <dlfcn.h>
+#include <signal.h>
+#include <string.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+#include "gpu.h"
+#include "probe.h"
+
+/* Set once sceAgcInit has returned, so a late-but-pending SIGALRM is a no-op. */
+static volatile sig_atomic_t g_init_done;
+
+static void watchdog_handler(int sig)
+{
+    (void)sig;
+
+    if (g_init_done) {
+        return; /* init actually returned; the disarm just lost the race */
+    }
+
+    /*
+     * This is the one place a payload may call _exit(): main() is wedged
+     * inside sceAgcInit and cannot return. Write the verdict through
+     * common/probe.c exactly like any other run, then terminate the process
+     * without running the CRT/atexit teardown.
+     */
+    (void)probe_result(-1, "AGC init stalled");
+    _exit(3);
+}
+
+int gpu_watchdog_arm(unsigned timeout_ms)
+{
+    struct sigaction sa;
+    struct itimerval itv;
+
+    g_init_done = 0;
+
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = watchdog_handler;
+    sa.sa_flags = 0;
+    if (sigaction(SIGALRM, &sa, NULL) != 0) {
+        return -1;
+    }
+
+    memset(&itv, 0, sizeof itv);
+    itv.it_value.tv_sec = timeout_ms / 1000u;
+    itv.it_value.tv_usec = (timeout_ms % 1000u) * 1000u;
+    if (setitimer(ITIMER_REAL, &itv, NULL) != 0) {
+        return -1;
+    }
+    return 0;
+}
+
+void gpu_watchdog_disarm(void)
+{
+    struct itimerval zero;
+
+    g_init_done = 1;
+    memset(&zero, 0, sizeof zero);
+    (void)setitimer(ITIMER_REAL, &zero, NULL);
+}
+
+int gpu_alloc_ladder(size_t requested_mib, size_t alignment, int memory_type,
+                     gpu_alloc *out)
+{
+    size_t ladder[GPU_LADDER_MAX_STEPS];
+    size_t n = gpu_ladder_plan(requested_mib, ladder, GPU_LADDER_MAX_STEPS);
+    size_t i;
+
+    for (i = 0; i < n; i++) {
+        size_t bytes = ladder[i] * 1024u * 1024u;
+        int64_t offset = -1;
+        int rc = sceKernelAllocateMainDirectMemory(bytes, alignment,
+                                                   memory_type, &offset);
+
+        probe_record("alloc size_mib=%lu rc=0x%08x", (unsigned long)ladder[i],
+                     (unsigned)rc);
+        if (rc == 0) {
+            out->offset = offset;
+            out->size_mib = ladder[i];
+            out->bytes = bytes;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+int gpu_teardown(void *agc, void *driver)
+{
+    typedef int (*teardown_fn)(void);
+    teardown_fn fn;
+    int found = 0;
+
+    /* Reverse order of init: undo sceAgcInit first, then the driver. */
+    fn = (teardown_fn)dlsym(agc, "sceAgcShutdown");
+    if (fn != NULL) {
+        probe_record("teardown=sceAgcShutdown=0x%08x", (unsigned)fn());
+        found++;
+    }
+    fn = (teardown_fn)dlsym(driver, "sceAgcDriverShutdown");
+    if (fn != NULL) {
+        probe_record("teardown=sceAgcDriverShutdown=0x%08x", (unsigned)fn());
+        found++;
+    }
+    fn = (teardown_fn)dlsym(driver, "sceAgcDriverClose");
+    if (fn != NULL) {
+        probe_record("teardown=sceAgcDriverClose=0x%08x", (unsigned)fn());
+        found++;
+    }
+    if (found == 0) {
+        probe_record("teardown=none-available");
+    }
+    return found;
+}
+
+void gpu_teardown_and_clear(void *agc, void *driver)
+{
+    (void)gpu_teardown(agc, driver);
+    (void)gpu_marker_clear();
+    probe_record("gpu-busy=cleared");
+}
