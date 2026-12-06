@@ -1,0 +1,114 @@
+# Architecture
+
+## Two shipping forms, and the difference matters
+
+A **payload** is an ELF built with [`ps5-payload-sdk`](https://github.com/ps5-payload-dev/sdk),
+sent to `elfldr` on TCP 9021, and executed inside an already-exploited console
+with system privileges. It prints to the loader's socket, so output needs no
+extra service.
+
+A **native app** is a packaged title (`PPSAxxxxx`) with a signed executable,
+launched from the home screen. It can own VideoOut and present frames.
+
+The CPU-side tests (`ram-*`) are payloads: no display, no AGC, no packaging.
+The GPU-side tests may have to be native apps, because driving the GPU means
+initialising AGC the way a title does. **This is not yet verified** (Q2 in the
+brief, filed as a spike). The plan assumes the harder case so the GPU work is
+not scheduled on an assumption.
+
+## Layout
+
+```
+payloads/<name>/        one binary per component, each with its own Makefile
+  Makefile
+  src/main.c
+common/                 shared, host-testable, no console dependencies
+  probe.h / probe.c     logging, verdict line, argument parsing
+  patterns.h / .c       deterministic fill + verify (the part worth testing)
+tests/host/             unit tests for common/, built with the host compiler
+tools/
+  run.sh                send an ELF to a console and record the transcript
+  seed_issues.sh        create labels, milestones and issues (idempotent)
+docs/                   the plan
+```
+
+`common/patterns.c` is the only place that decides what a "correct" memory
+pattern is, and it is compiled a second time by the host test suite. A test that
+passes on the host and fails on the console is therefore a memory fault, not a
+pattern bug.
+
+## Test design
+
+### What each test owns
+
+Each test allocates its own region and never addresses anything else — R1 in the
+brief. No test reads system memory, maps physical addresses, or pokes another
+process. The reason is not politeness: a test that corrupts the shell tells you
+nothing about the GPU and costs a reboot.
+
+### Patterns
+
+Four independent checks, because each catches a different failure:
+
+| pattern | catches |
+|---|---|
+| address-in-address (each 64-bit word holds its own virtual address) | aliasing, a stuck address bit, a swapped line |
+| walking ones / zeros | a stuck data bit, a shorted lane |
+| 32-bit PRNG stream (xorshift, seeded) | random single-bit flips under load |
+| block XOR / complement | coupling between adjacent cells |
+
+The first is the important one on a machine that is aliasing memory: a word that
+reads back as *another* word's address localises the fault to a bit in the
+address path.
+
+### Reporting
+
+Every line is `key=value` or a fixed-column record; the verdict is the last line:
+
+```
+probe=ram-pattern version=0.1.0 seed=0x5eed size_mib=512 passes=8
+pattern=address-in-address pass=1 errors=0
+pattern=walking-ones pass=1 errors=0
+pattern=prng pass=0 errors=3 first=0x0000007f3a2c1000 expect=0x4d2c... got=0x4d28...
+RESULT: FAIL 3 errors
+```
+
+`first=` carries the offending address so a failure can be compared across runs.
+Addresses that move are corruption; an address that repeats is a code path.
+
+### Bounded by default
+
+`--seconds` and `--passes` both default to something that finishes in under two
+minutes. A test that can run forever is a test that ends with someone pulling
+the power cord, which we know corrupts the evidence (the southbridge log fills
+with `80C00140` forced-off records).
+
+## GPU path
+
+Driven through AGC, the console's low-level graphics interface, following the
+structure of [`ps5-agc-gears`](https://github.com/mpereiraesaa/ps5-agc-gears)
+(GPL-3.0, independently authored AGC integration, gfx1013 shaders, exact
+fence/flip ownership):
+
+1. initialise AGC, obtain a graphics context;
+2. allocate a colour target through AGC direct memory;
+3. submit a clear (or a minimal draw) that writes a known pattern;
+4. wait on the fence that the submission returns;
+5. read the surface back through the CPU mapping and verify with the same
+   `common/patterns.c` code the RAM tests use.
+
+Step 4 is the actual GPU test: a ring timeout is exactly the
+`GPU_FAULT_SUSPENDPOINT_TIMEOUT` the console already produces, so a submission
+that never fences is the same failure the games hit, reproduced under control.
+
+Shader compilation is a real dependency: the public `amdllpc` build must support
+`-gfxip=10.1.3`. Until that is in place `gpu-smoke` can only do clears and
+copies, which is still enough to exercise submission and completion.
+
+## What would make a test invalid
+
+- Any allocation reused between patterns without a full rewrite: a stale line in
+  cache can return a good value for a bad cell.
+- Verifying before `msync`/fence when the GPU wrote the data.
+- Running two tests concurrently: a shared failure then cannot be attributed.
+- Comparing verdicts across firmware versions without recording the version.

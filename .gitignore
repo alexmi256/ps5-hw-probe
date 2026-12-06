@@ -1,0 +1,10 @@
+*.elf
+*.prx
+*.sprx
+out/
+build/
+*.o
+*.d
+captures/
+transcripts/
+.DS_Store

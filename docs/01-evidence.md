@@ -1,0 +1,69 @@
+# Evidence that scoped the tests
+
+Everything here was measured on the failing console before this repository
+existed. Each row names the instrument, so a reader can re-run it.
+
+## Fault signature (kernel log, live capture over `klogsrv` :3232)
+
+| field | value |
+|---|---|
+| exception | `0xa0d0c00c` — `GPU_FAULT_SUSPENDPOINT_TIMEOUT_IN_RUN_ASYNC` |
+| variant | `0xa0d0c00d` — the same code in a SUSPEND context |
+| second family | `0xa0d0c005` — `GPU_FAULT_PAGE_FAULT_ASYNC`, GPU write to an unmapped VA |
+| suspension hint | `suspendPoint() is not called for 45 seconds`, `Killing Shell UI since HP3D has timed out` |
+| userspace family | one title produced `SIGSEGV`, page fault, `copyin: nonsleeping lock` |
+| result | title killed, `CE-108255-1`, console stays up |
+
+Two distinct fault families on different titles — a CPU wild read and a GPU
+unmapped write — point at the memory both sides share rather than at one title's
+code. A third of the titles produced a suspend-point timeout, which is the GPU
+ceasing to advance.
+
+## Coredumps (`.prosperodmp`, LZ4 frame → ELF64 `ET_CORE`)
+
+- Fatal code duplicated at `PROCESS_INFO+0x68` and `GPU_INFO+0x2c`.
+- NVMe SMART inside the dump: 43.9 °C, 81 % spare, 0 media errors, 4 unsafe
+  shutdowns. Storage is not the story.
+- No temperature data of any kind exists inside a dump.
+
+## Telemetry (ps5-exporter `/metrics`, 0.5 s interval)
+
+- 17 die sensors (`soc0`–`soc15`, `cpu`): peak 51–53 °C, spread 6–7 °C, fan duty
+  1.0 for the whole run.
+- GPU boost held ~2.1 GHz up to the last pre-fault sample; rail power collapses
+  only *after* the fault, which is the load disappearing, not the cause.
+- Time to fault did not move when the console was moved to a colder room.
+
+## Southbridge errlog (`errlog 00..1F` over UART, checksummed)
+
+- Before a clear: 32 records dominated by `80C00140` (forced power off via the
+  power button), `80800000` (kernel panic), `C0020303` (APU not responding),
+  `80810001` (power sequence), `80000009` (AC in detect) — all consistent with
+  manual power-cycling after freezes, not with the crashes themselves.
+- After clearing the buffer and triggering the crashes repeatedly: **empty**.
+  No power-sequence event, no APU halt, no panic. The OS survived each crash.
+
+That contrast is the strongest single result: the crashes are handled in
+software, so the southbridge never sees them. Power delivery did not glitch.
+
+## Controls that eliminated the obvious
+
+| hypothesis | test | result |
+|---|---|---|
+| jailbreak stack | boot with no exploit, no payloads, play the same disc title | crashes identically |
+| install data | delete and reinstall the title from disc | crashes identically |
+| database / cache | Safe Mode Rebuild Database, Clear Cache | no change |
+| display bandwidth | 720p output | crashes identically |
+| thermal | max fan, cold room, die sensor spread | no change in time-to-fault |
+
+## What this means for the tests
+
+1. A fault that the OS survives must be *observed from inside*, which is why the
+   tests are payloads that print a verdict rather than log scrapers.
+2. Two fault families sharing one memory pool means a **pattern test** on that
+   pool is the highest-information test available: it either returns the bytes
+   it wrote or it does not, with no interpretation in between.
+3. Because the GPU also faults, the pool must be tested from **both sides** of
+   the memory controller — CPU-side (`ram-*`) and GPU-side (`vram-*`).
+4. Thermal and power being ruled out means the tests do not need to run long to
+   be meaningful; a 60-second soak that flips one bit is a positive result.
