@@ -3,6 +3,20 @@
 Everything here was measured on the failing console before this repository
 existed. Each row names the instrument, so a reader can re-run it.
 
+### Two crash modes
+
+Crash mode matters more than it looks:
+
+- **Mode A — clean app crash.** Title dies, `CE-108255-1` dialog, console stays
+  up. This is the common case and the one the controls below were run against.
+- **Mode B — hard freeze.** Console locks up, no dialog, power-button hold
+  required. The southbridge then logs `80C00140` — which is the *reset*, not the
+  fault.
+
+An errlog full of `80C00140` therefore says "the owner reset the console twelve
+times", not "the console faulted twelve times". Clear the buffer before reading,
+or you are measuring your own resets.
+
 ## Fault signature (kernel log, live capture over `klogsrv` :3232)
 
 | field | value |
@@ -54,6 +68,7 @@ software, so the southbridge never sees them. Power delivery did not glitch.
 | install data | delete and reinstall the title from disc | crashes identically |
 | database / cache | Safe Mode Rebuild Database, Clear Cache | no change |
 | display bandwidth | 720p output | crashes identically |
+| workload intensity | menu-driven slideshow recap (static images, negligible 3D) | crashes identically |
 | thermal | max fan, cold room, die sensor spread | no change in time-to-fault |
 
 ## What this means for the tests

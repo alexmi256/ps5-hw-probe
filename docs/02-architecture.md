@@ -105,6 +105,29 @@ Shader compilation is a real dependency: the public `amdllpc` build must support
 `-gfxip=10.1.3`. Until that is in place `gpu-smoke` can only do clears and
 copies, which is still enough to exercise submission and completion.
 
+## Assume the console can hang
+
+The console under test freezes hard, sometimes with no log written at all. A test
+harness that assumes a responsive target will hang the operator's terminal at the
+worst moment, and a harness that blindly retries will turn one freeze into three.
+
+Rules for anything that talks to it:
+
+1. **Probe before use.** Check that the loader port (`9021`) accepts a connection
+   before sending, that FTP (`2121`) responds, and that the console answers a
+   ping. A refused connection is a normal state, not an exception.
+2. **Never block indefinitely.** Every read has a deadline; a payload that
+   produces no `RESULT:` within its expected duration is classified as
+   `UNKNOWN (console stopped responding)`, not left running.
+3. **Never auto-retry after a silence.** A silent console most likely needs a
+   power cycle, which only the owner can do. Retrying hides the event and adds
+   second failure to an already corrupted state.
+4. **Record the state you found, not the state you wanted.** Transports start with
+   a one-line status block: reachable / ports open / loader version / firmware.
+5. **Assume our own programs will crash it.** They exercise the exact component
+   that is failing. A test that hangs is data; a harness that assumes otherwise
+   is a bug.
+
 ## What would make a test invalid
 
 - Any allocation reused between patterns without a full rewrite: a stale line in

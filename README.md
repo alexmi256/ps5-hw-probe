@@ -49,6 +49,7 @@ payloads exist. Full reasoning and the raw fault evidence: `docs/01-evidence.md`
 | [`docs/02-architecture.md`](docs/02-architecture.md) | payload vs native app, repo layout, why one component per binary |
 | [`docs/03-conventions.md`](docs/03-conventions.md) | toolchain pins, output format, definition of done |
 | [`docs/04-delivery-plan.md`](docs/04-delivery-plan.md) | milestones, issue map, critical path, open questions |
+| [`docs/06-investigation-log.md`](docs/06-investigation-log.md) | everything tried before this repo existed, in order, with the traps |
 | [`AGENTS.md`](AGENTS.md) | rules for coding agents working in this repo |
 
 ## Test programs
