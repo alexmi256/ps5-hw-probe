@@ -22,10 +22,13 @@ FROM debian:trixie-slim
 
 ARG DEBIAN_FRONTEND=noninteractive
 
+# `llvm` is not optional: the SDK resolves the real compiler through
+# `prospero-llvm-config --bindir`, so llvm-config must exist.
+#
 # Toolchain. Deliberately the distro's current clang/lld rather than a pinned
 # version: newer is preferred unless something is explicitly known to break.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        bash ca-certificates clang lld \
+        bash ca-certificates clang lld llvm \
         make git unzip wget file xxd binutils \
         python3 python3-pyelftools \
     && rm -rf /var/lib/apt/lists/*
