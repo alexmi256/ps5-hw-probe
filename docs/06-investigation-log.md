@@ -206,13 +206,21 @@ those three yet, which is precisely what this repository exists to do.
    spoken to, not even across a boot. Poll `errlog` and diff instead.
 5. **Do not trust the errlog until you have cleared it.** Otherwise you are
    reading your own power-button resets.
-6. **The PS5 FTP server lies.** `NLST` on a missing path returns the *current*
+6. **The PS5 FTP server lies, twice.** First, `NLST <path>` on a missing path returns the *current* directory and `RETR` on a directory streams raw dirent blocks instead of failing. Second, its capabilities change between payload versions: v0.22 dropped directory listing entirely (trap 9). `NLST` on a missing path returns the *current*
    directory, and `RETR` on a directory streams raw dirent blocks instead of
    failing. A "copy the crash dumps" loop once mirrored two levels of `/`.
    Verify with `CWD`+`PWD` and whitelist names.
 7. **A crash video is not evidence.** Screen recording, no fault data.
 8. **`klog` has no temperatures**, and a `.prosperodmp` has no temperatures
    either. Any thermal claim must come from exporter metrics across the hang.
+9. **The crash dumps did not move after the firmware update.** On 13.60 they are
+   still at `/devlog/system/sce_coredumps.0/<TITLEID>_<tick>/`. What changed is
+   the FTP server: the autoloaded `ftpsrv` is now **v0.22**, which has no `NLST`,
+   `CWD`, `LIST` or `MLST` (`MLSD` returns `550`), and `RETR`/`SIZE` stop working
+   below path depth 3. A listing-based poller therefore captures nothing and
+   looks like a moved directory. Verified by `RETR` on the parent (dirent blocks
+   contain `PPSA38500_1796534319`) while `RETR` on any child returns `550`.
+   Any future capture must fetch a known flat path, not enumerate.
 
 ## If you have this symptom, do this in order
 

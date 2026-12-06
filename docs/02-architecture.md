@@ -105,6 +105,36 @@ Shader compilation is a real dependency: the public `amdllpc` build must support
 `-gfxip=10.1.3`. Until that is in place `gpu-smoke` can only do clears and
 copies, which is still enough to exercise submission and completion.
 
+## Output channel (measured on firmware 13.60)
+
+Payload stdout does **not** reach the loader socket:
+
+- `elfldr` accepts the ELF, closes the connection immediately, and the payload's
+  `printf` output is lost. The only proof of execution is the kernel log line
+  `# process pid=N, payload.elf calls exit() exit_value=0`.
+- `sceKernelSendNotificationRequest` works (the SDK's `hello_world` uses it) but
+  it renders a screen notification, not a machine-readable record.
+- The autoloaded `ftpsrv` is v0.22 and does not implement `NLST`, `CWD`, `LIST`
+  or `MLST`; `MLSD` answers `550`. `RETR`/`SIZE` work, but only down to path
+  depth 3 — `/devlog/system/sce_coredumps.0` answers, anything below it returns
+  `550`.
+
+So a payload cannot print its verdict, and a runner cannot list the filesystem to
+find one. `common/probe.c` (issue #2) therefore writes results to a **flat file at
+a known depth-3 path** and the runner fetches that exact path:
+
+1. append each record to `/data/probe-<name>.log` with `O_APPEND`, flushed per
+   line — a hang mid-test still leaves the records that were produced;
+2. write the `RESULT:` line last and `fsync` it;
+3. optionally emit one UDP datagram to a host read from
+   `/data/ps5-hw-probe/agent.conf`, for live observation;
+4. the runner truncates the log before the run and `RETR`s it afterwards, never
+   listing a directory.
+
+That design is a direct consequence of the console's behaviour, not a
+preference — anything that assumes a working `ls` will silently capture nothing,
+which is exactly how the previous crash-capture tooling failed.
+
 ## Assume the console can hang
 
 The console under test freezes hard, sometimes with no log written at all. A test
