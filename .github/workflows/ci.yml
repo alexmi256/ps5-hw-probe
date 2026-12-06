@@ -1,0 +1,36 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  host-tests:
+    name: host tests (no console, no SDK)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: make check
+        run: make check
+
+  container-build:
+    name: reference container builds a payload
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: build image
+        run: docker build -t ps5-hw-probe-build docker/
+      - name: report toolchain
+        run: docker run --rm ps5-hw-probe-build cat /etc/ps5-hw-probe-buildenv.txt
+      - name: build the SDK sample
+        run: |
+          docker run --rm -v "$PWD":/work -w /work ps5-hw-probe-build \
+            sh -c 'make -C $PS5_PAYLOAD_SDK/samples/hello_world && readelf -h $PS5_PAYLOAD_SDK/samples/hello_world/hello_world.elf | grep -E "OS/ABI|Entry"'
+      - name: build every payload in the repo
+        run: |
+          for d in payloads/*/; do
+            [ -f "$d/Makefile" ] || continue
+            echo "== $d"
+            docker run --rm -v "$PWD":/work -w /work ps5-hw-probe-build make -C "$d"
+          done

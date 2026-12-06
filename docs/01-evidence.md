@@ -33,6 +33,42 @@ unmapped write — point at the memory both sides share rather than at one title
 code. A third of the titles produced a suspend-point timeout, which is the GPU
 ceasing to advance.
 
+### After the 13.60 update (two titles, six crashes)
+
+| title | access | permission | raw fault info | VA |
+|---|---|---|---|---|
+| GTA VI | Write | `0x5` | `0x00141051` | `0x148f47a000` (82 GiB) |
+| GTA VI | Write | `0x5` | `0x00141051` | `0x14a2488000` (82 GiB) |
+| GTA VI | Write | `0x5` | `0x00141051` | `0x11a2650000` (70 GiB) |
+| Guardians of the Galaxy | Read | `0x3` | `0x00101031` | `0x20810000` (0.5 GiB) |
+| Guardians of the Galaxy | Read | `0x3` | `0x00101031` | `0x1a88000` (26 MiB) |
+| Guardians of the Galaxy | Read | `0x3` | `0x00101031` | `0x43c900004000` (69 412 GiB) |
+
+All six are `0xa0d0c005 GPU_FAULT_PAGE_FAULT_ASYNC`; the suspend-point timeouts
+that dominated 12.00 did not recur. Three things are new:
+
+1. **Reads fault as well as writes.** The GPU is not only failing to write to a
+   buffer the game asked for; it is also reading from unmapped addresses. A
+   single title writing a bad pointer cannot explain both directions across two
+   independent engines.
+2. **The raw fault word is stable per direction** (`0x00141051` write,
+   `0x00101031` read), so the reporting path is intact and the difference is the
+   access, not the encoder.
+3. **One address is not plausible as an allocation** — 69 412 GiB. Games do not
+   compute pointers into the tens of terabytes; a corrupted descriptor or page
+   table entry does.
+
+Time to failure still varies from 3.5 s to 227.9 s, so there is no fixed code
+path being walked. `REMAP err:0` in every block: the driver's remap step reports
+no error of its own.
+
+Reading: the GPU is being handed addresses that its page tables do not map, in
+both directions, at addresses that are sometimes impossible. That is the
+signature of the address-translation path — page tables, descriptors, or the
+memory holding them — rather than of one title's buffer arithmetic. It raises the
+priority of `vram-pattern` (#9) above `gpu-soak` (#8): the question is whether the
+GPU's own writes read back correctly, not how long it can sustain traffic.
+
 ## Coredumps (`.prosperodmp`, LZ4 frame → ELF64 `ET_CORE`)
 
 - Fatal code duplicated at `PROCESS_INFO+0x68` and `GPU_INFO+0x2c`.

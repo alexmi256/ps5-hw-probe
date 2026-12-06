@@ -7,11 +7,22 @@ IMAGE  ?= ps5-hw-probe-build
 DOCKER ?= docker
 MOUNT  := -v "$(CURDIR):/work" -w /work
 
-.PHONY: help docker-build docker-info docker-shell docker-sample
+.PHONY: help check docker-build docker-info docker-shell docker-sample
 
 help: ## show this help
 	@grep -hE '^[a-z-]+:.*?## ' $(MAKEFILE_LIST) \
 		| awk -F':.*?## ' '{printf "  %-14s %s\n", $$1, $$2}'
+
+# Host tests: no SDK, no console, no container. This is the CI signal.
+HOST_CC     ?= cc
+HOST_CFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror
+
+check: out/test_patterns ## run host unit tests (no SDK, no console)
+	@./out/test_patterns
+
+out/test_patterns: tests/host/test_patterns.c common/patterns.c common/patterns.h
+	@mkdir -p out
+	$(HOST_CC) $(HOST_CFLAGS) -o $@ tests/host/test_patterns.c common/patterns.c
 
 docker-build: ## build the reference build image
 	$(DOCKER) build -t $(IMAGE) docker/
