@@ -7,10 +7,10 @@
  * host. A payload can read them, so it copies them somewhere shallow and leaves
  * a manifest naming what it took.
  *
- * Measured on firmware 13.60: this payload's process sees
- * /devlog/system/sce_coredumps.0 as EMPTY (0 entries) while ftpsrv sees the
- * dump directories there, so the copy loop finds nothing. The listing code is
- * kept because it is the evidence for that difference.
+ * Measured on firmware 13.60: by the time this ran, the directory was already
+ * empty (the console deletes coredumps quickly). The listing code is kept
+ * because it is how that was established: a dirent block can still name
+ * deleted entries, so listing and reading disagree after a cleanup.
  *
  * Non-destructive: reads the source tree, writes only under /data/crash/.
  * Exit codes: 0 = copied at least one dump, 2 = found nothing, 1 = could not

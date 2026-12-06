@@ -221,17 +221,18 @@ those three yet, which is precisely what this repository exists to do.
    looks like a moved directory. Verified by `RETR` on the parent (dirent blocks
    contain `PPSA38500_1796534319`) while `RETR` on any child returns `550`.
    Any future capture must fetch a known flat path, not enumerate.
-10. **A payload cannot see the coredump tree, but ftpsrv can.** Running an
-    `opendir`/`readdir` walker *inside* a payload against
-    `/devlog/system/sce_coredumps.0` returns **0 entries** (`opendir` succeeds,
-    no error), while the same path fetched over ftpsrv shows the dump
-    directories in its dirent blocks. `/devlog` and `/devlog/system` list
-    correctly from the payload, so it is that directory's view that differs —
-    a per-process filesystem namespace, not permissions (a permission problem
-    would fail `opendir`, not return empty).
-    Consequence: exfiltrating dumps has to happen in the context that can see
-    them (the file server), or through a server that supports recursion. A
-    payload-based copier is the wrong tool for this particular directory.
+10. **Coredumps are deleted quickly, and a stale dirent block outlives them.**
+    With ftpsrv v1.16-ng, `NLST /devlog/system/sce_coredumps.0` returns only
+    `.` and `..`, while `RETR` of the same directory still streams a 64 KiB
+    dirent block containing `PPSA38500_1796534319` and `NPXS40087_1796523136`.
+    The names are real but the entries are gone: the block has not been
+    overwritten yet. A payload `opendir`/`readdir` walk returned 0 entries for
+    the same reason — the directory was empty by then, not invisible.
+    **An earlier version of this note claimed a per-process filesystem view.
+    That was wrong**, and the stale dirent block is what produced the illusion.
+    Consequence: a capture has to be running *before* the crash and copy the
+    directory within seconds. Anything that discovers dumps later is reading
+    deleted entries.
 
 ## If you have this symptom, do this in order
 
