@@ -12,6 +12,7 @@
  * open the source directory.
  */
 #include <dirent.h>
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -74,11 +75,22 @@ int main(void)
 
         DIR *sub = opendir(dir);
         if (sub == NULL) {
+            fprintf(man, "opendir-failed %s errno=%d\n", entry->d_name, errno);
+            fflush(man);
             continue;
         }
         struct dirent *file;
+        int seen = 0;
         while ((file = readdir(sub)) != NULL) {
-            if (strstr(file->d_name, ".prosperodmp") == NULL) {
+            if (file->d_name[0] == '.') {
+                continue;
+            }
+            if (seen++ < 12) {
+                fprintf(man, "seen %s/%s\n", entry->d_name, file->d_name);
+                fflush(man);
+            }
+            if (strstr(file->d_name, "prosperodmp") == NULL &&
+                strstr(file->d_name, "core") == NULL) {
                 continue;
             }
             char from[640], to[640];
