@@ -107,6 +107,34 @@ software, so the southbridge never sees them. Power delivery did not glitch.
 | workload intensity | menu-driven slideshow recap (static images, negligible 3D) | crashes identically |
 | thermal | max fan, cold room, die sensor spread | no change in time-to-fault |
 
+## Component tests run so far
+
+`ram-pattern` on firmware 13.60, console 192.168.8.170:
+
+| run | size | passes | patterns | written + verified | verdict |
+|---|---|---|---|---|---|
+| 1 | 512 MiB | 4 | 4 | ~8 GiB | PASS, 0 mismatches |
+| 2 | 2048 MiB | 2 | 4 | ~16 GiB | PASS, 0 mismatches |
+
+Per pattern the 2 GiB run took ~55 s (fill dominates verify), so roughly
+0.3 GB/s of traffic including the rewrite. Twelve full rewrites of two gigabytes
+produced not one mismatched word.
+
+Two readings, and the second matters more:
+
+1. The GDDR6 cells return what is written to them **under CPU traffic**, across
+   two gigabytes — a quarter of the console's memory, which is as much as a
+   single allocation will reasonably take.
+2. This says nothing yet about the GPU's view of that memory. The crash evidence
+   is GPU page faults in both directions, and page tables are not cells: a
+   translation table the GPU reads wrongly is invisible to a CPU fill and
+   verify. That is what `vram-pattern` (#9) exists to test, and why a PASS here
+   does not close the memory question.
+
+Note: the config parser clamps `size_mib` to 2048, so a request for 4096 is
+silently scaled down. Deliberate (one allocation, bounded run) but worth knowing
+when reading a log.
+
 ## What this means for the tests
 
 1. A fault that the OS survives must be *observed from inside*, which is why the
