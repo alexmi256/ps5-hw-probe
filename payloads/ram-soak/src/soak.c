@@ -51,6 +51,8 @@ const char *soak_mode_name(soak_mode mode)
         return "random";
     case SOAK_MODE_MIXED:
         return "mixed";
+    case SOAK_MODE_ALL:
+        return "all";
     default:
         return "unknown";
     }
@@ -80,7 +82,8 @@ void soak_shuffle(size_t *order, size_t nblocks, uint64_t seed)
     }
 }
 
-void soak_write_block(void *buf, size_t len, size_t block_idx, uint64_t seed)
+void soak_write_block(void *buf, size_t len, size_t block_idx, uint64_t seed,
+                      pattern_id pattern)
 {
     size_t off = block_idx * SOAK_BLOCK_BYTES;
     size_t end = off + SOAK_BLOCK_BYTES;
@@ -93,20 +96,21 @@ void soak_write_block(void *buf, size_t len, size_t block_idx, uint64_t seed)
         end = len;
     }
     while (off + sizeof(uint64_t) <= end) {
-        uint64_t word = pattern_word(SOAK_PATTERN, buf, off, seed);
+        uint64_t word = pattern_word(pattern, buf, off, seed);
 
         memcpy(bytes + off, &word, sizeof word);
         off += sizeof(uint64_t);
     }
     if (off < end) {
-        uint64_t word = pattern_word(SOAK_PATTERN, buf, off, seed);
+        uint64_t word = pattern_word(pattern, buf, off, seed);
 
         memcpy(bytes + off, &word, end - off);
     }
 }
 
 size_t soak_verify_block(const void *buf, size_t len, size_t block_idx,
-                         uint64_t seed, pattern_mismatch *out, size_t max_out)
+                         uint64_t seed, pattern_id pattern,
+                         pattern_mismatch *out, size_t max_out)
 {
     size_t off = block_idx * SOAK_BLOCK_BYTES;
     size_t end = off + SOAK_BLOCK_BYTES;
@@ -120,7 +124,7 @@ size_t soak_verify_block(const void *buf, size_t len, size_t block_idx,
         end = len;
     }
     while (off + sizeof(uint64_t) <= end) {
-        uint64_t want = pattern_word(SOAK_PATTERN, buf, off, seed);
+        uint64_t want = pattern_word(pattern, buf, off, seed);
         uint64_t got;
 
         memcpy(&got, bytes + off, sizeof got);
@@ -145,6 +149,8 @@ typedef struct {
     uint64_t deadline_us;
     uint64_t start_us;
     uint64_t next_tick_us;
+    uint64_t tick_interval_us;
+    pattern_id pattern;
     soak_result *result;
 } run_ctx;
 
@@ -175,7 +181,7 @@ static void maybe_tick(run_ctx *c)
     while (now >= c->next_tick_us) {
         c->opts->tick(c->opts->tick_ctx, now - c->start_us,
                       c->result->bytes_written, c->result->mismatches);
-        c->next_tick_us += 1000000ULL;
+        c->next_tick_us += c->tick_interval_us;
     }
 }
 
@@ -186,7 +192,7 @@ static void write_one(run_ctx *c, void *buf, size_t len, size_t block_idx)
     if (n == 0) {
         return;
     }
-    soak_write_block(buf, len, block_idx, c->seed);
+    soak_write_block(buf, len, block_idx, c->seed, c->pattern);
     c->result->bytes_written += n;
 }
 
@@ -204,7 +210,7 @@ static void verify_one(run_ctx *c, void *buf, size_t len, size_t block_idx)
     if (c->opts != NULL && c->opts->before_verify != NULL) {
         c->opts->before_verify(c->opts->hook_ctx, block_idx, buf, len, c->seed);
     }
-    bad = soak_verify_block(buf, len, block_idx, c->seed, local, cap);
+    bad = soak_verify_block(buf, len, block_idx, c->seed, c->pattern, local, cap);
     c->result->bytes_verified += n;
     if (bad == 0) {
         return;
@@ -262,6 +268,28 @@ static void random_sweep(run_ctx *c, void *buf, size_t len, size_t nblocks,
     }
 }
 
+/*
+ * One full pass with a single pattern: rewrite the whole buffer, then verify
+ * the whole buffer. Used by SOAK_MODE_ALL, where the caller cycles the four
+ * patterns and counts each completed pass. Write-all-then-verify-all mirrors
+ * ram-pattern so a stale cache line can never mask a bad cell.
+ */
+static void pattern_pass(run_ctx *c, void *buf, size_t len, size_t nblocks,
+                         pattern_id pattern)
+{
+    size_t i;
+
+    c->pattern = pattern;
+    for (i = 0; i < nblocks && !stop_now(c); i++) {
+        write_one(c, buf, len, i);
+        maybe_tick(c);
+    }
+    for (i = 0; i < nblocks && !stop_now(c); i++) {
+        verify_one(c, buf, len, i);
+        maybe_tick(c);
+    }
+}
+
 int soak_run(void *buf, size_t len, soak_mode mode, uint64_t seed,
              const soak_options *opts, soak_result *result)
 {
@@ -277,6 +305,10 @@ int soak_run(void *buf, size_t len, soak_mode mode, uint64_t seed,
     ctx.opts = opts;
     ctx.seed = seed;
     ctx.deadline_us = opts != NULL ? opts->deadline_us : 0;
+    ctx.pattern = SOAK_PATTERN;
+    ctx.tick_interval_us = (opts != NULL && opts->tick_interval_us != 0)
+                               ? opts->tick_interval_us
+                               : 1000000ULL;
     ctx.result = result;
 
     if (mode == SOAK_MODE_RANDOM || mode == SOAK_MODE_MIXED) {
@@ -287,13 +319,30 @@ int soak_run(void *buf, size_t len, soak_mode mode, uint64_t seed,
     }
 
     ctx.start_us = monotonic_us();
-    ctx.next_tick_us = ctx.start_us + 1000000ULL;
+    ctx.next_tick_us = ctx.start_us + ctx.tick_interval_us;
 
     while (!stop_now(&ctx)) {
         if (mode == SOAK_MODE_SEQUENTIAL) {
             sequential_sweep(&ctx, buf, len, nblocks);
         } else if (mode == SOAK_MODE_RANDOM) {
             random_sweep(&ctx, buf, len, nblocks, order, sweep);
+        } else if (mode == SOAK_MODE_ALL) {
+            pattern_pass(&ctx, buf, len, nblocks,
+                         (pattern_id)(ctx.result->passes % PATTERN_COUNT));
+            /* Only a pass that ran to completion counts: a pass the deadline cut
+             * short is not a "full pass". stop_now() is false only when the pass
+             * wrote and verified every block without exhausting the deadline or
+             * the mismatch budget. */
+            if (!stop_now(&ctx)) {
+                pattern_id id =
+                    (pattern_id)(ctx.result->passes % PATTERN_COUNT);
+
+                ctx.result->passes++;
+                if (ctx.opts != NULL && ctx.opts->on_pass != NULL) {
+                    ctx.opts->on_pass(ctx.opts->pass_ctx, ctx.result->passes,
+                                      id);
+                }
+            }
         } else if ((sweep & 1u) == 0) {
             sequential_sweep(&ctx, buf, len, nblocks);
         } else {

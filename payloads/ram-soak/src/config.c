@@ -75,6 +75,10 @@ static int parse_mode(const char *s, const char *end, soak_mode *out)
         *out = SOAK_MODE_MIXED;
         return 0;
     }
+    if (key_matches(s, end, "all")) {
+        *out = SOAK_MODE_ALL;
+        return 0;
+    }
     return -1;
 }
 
@@ -100,11 +104,23 @@ static unsigned clamp_seconds(unsigned long long v)
     return (unsigned)v;
 }
 
+static unsigned clamp_tick_s(unsigned long long v)
+{
+    if (v < SOAK_CONFIG_TICK_S_MIN) {
+        return SOAK_CONFIG_TICK_S_MIN;
+    }
+    if (v > SOAK_CONFIG_TICK_S_MAX) {
+        return SOAK_CONFIG_TICK_S_MAX;
+    }
+    return (unsigned)v;
+}
+
 void soak_config_init(soak_config *cfg)
 {
     cfg->size_mib = SOAK_CONFIG_DEFAULT_SIZE_MIB;
     cfg->seconds = SOAK_CONFIG_DEFAULT_SECONDS;
     cfg->mode = SOAK_CONFIG_DEFAULT_MODE;
+    cfg->tick_s = SOAK_CONFIG_DEFAULT_TICK_S;
     cfg->seed = SOAK_CONFIG_DEFAULT_SEED;
 }
 
@@ -151,6 +167,13 @@ int soak_config_parse_line(soak_config *cfg, const char *line, size_t len)
             return -1;
         }
         cfg->mode = m;
+        return 0;
+    }
+    if (key_matches(p, key_end, "tick_s")) {
+        if (parse_unsigned(val, val_end, &v) != 0) {
+            return -1;
+        }
+        cfg->tick_s = clamp_tick_s(v);
         return 0;
     }
     if (key_matches(p, key_end, "seed")) {

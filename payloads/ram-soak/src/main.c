@@ -10,8 +10,9 @@
  *
  * The loader passes no argv, so configuration comes from
  * /data/ps5-hw-probe/ram-soak.conf (see config.h): optional size_mib, seconds,
- * mode and seed lines. Defaults stand when the file is absent or a key is
- * missing.
+ * mode, tick_s and seed lines. Defaults stand when the file is absent or a key
+ * is missing. mode=all cycles the four patterns and records a pass=<n> line as
+ * each full pass completes, so a multi-hour run can be read at a glance.
  *
  * Non-destructive: only the buffer this process allocated is written. The
  * verdict is written by common/probe.c; this file returns from main, never
@@ -41,6 +42,13 @@ static void on_tick(void *ctx, uint64_t elapsed_us, uint64_t bytes,
                  (unsigned long)bytes, (unsigned long)errors);
 }
 
+static void on_pass(void *ctx, uint64_t pass, pattern_id id)
+{
+    (void)ctx;
+
+    probe_record("pass=%lu pattern=%s", (unsigned long)pass, pattern_name(id));
+}
+
 int main(void)
 {
     soak_config cfg;
@@ -63,10 +71,11 @@ int main(void)
 
     /* Record what was actually used, including how many malformed lines the
      * parser had to drop, so a run is reproducible from its own log. */
-    probe_record("config=size_mib=%lu seconds=%u mode=%s seed=%lu rejected=%lu",
+    probe_record("config=size_mib=%lu seconds=%u mode=%s tick_s=%u "
+                 "seed=%lu rejected=%lu",
                  (unsigned long)cfg.size_mib, cfg.seconds,
-                 soak_mode_name(cfg.mode), (unsigned long)cfg.seed,
-                 (unsigned long)rejected);
+                 soak_mode_name(cfg.mode), cfg.tick_s,
+                 (unsigned long)cfg.seed, (unsigned long)rejected);
 
     requested_bytes = cfg.size_mib * 1024u * 1024u;
     buf = malloc(requested_bytes);
@@ -81,10 +90,13 @@ int main(void)
                  (unsigned long)cfg.size_mib, (unsigned long)cfg.size_mib);
 
     opts.deadline_us = (uint64_t)cfg.seconds * 1000000ULL;
+    opts.tick_interval_us = (uint64_t)cfg.tick_s * 1000000ULL;
     opts.before_verify = NULL;
     opts.hook_ctx = NULL;
     opts.tick = on_tick;
     opts.tick_ctx = NULL;
+    opts.on_pass = on_pass;
+    opts.pass_ctx = NULL;
 
     if (soak_run(buf, requested_bytes, cfg.mode, cfg.seed, &opts, &result) != 0) {
         free(buf);
@@ -101,10 +113,11 @@ int main(void)
         unsigned long mib_s = sec != 0 ? mib / sec : 0;
 
         probe_record("soak=mode=%s bytes=%lu verified=%lu seconds=%lu "
-                     "throughput_mib_s=%lu",
+                     "throughput_mib_s=%lu pass=%lu",
                      soak_mode_name(cfg.mode),
                      (unsigned long)result.bytes_written,
-                     (unsigned long)result.bytes_verified, sec, mib_s);
+                     (unsigned long)result.bytes_verified, sec, mib_s,
+                     (unsigned long)result.passes);
     }
 
     if (result.mismatches == 0) {

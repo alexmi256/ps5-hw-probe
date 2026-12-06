@@ -134,6 +134,70 @@ static void test_corruption_every_mode(void)
     free(buf);
 }
 
+/* Records the first few pass notifications from SOAK_MODE_ALL so the test can
+ * assert the pattern cycle and the 1-based pass numbering. */
+typedef struct {
+    uint64_t passno[8];
+    pattern_id pattern[8];
+    size_t count;
+} pass_log_ctx;
+
+static void record_pass(void *opaque, uint64_t pass, pattern_id id)
+{
+    pass_log_ctx *c = opaque;
+
+    if (c->count < sizeof c->passno / sizeof c->passno[0]) {
+        c->passno[c->count] = pass;
+        c->pattern[c->count] = id;
+        c->count++;
+    }
+}
+
+static void test_mode_all_cycle(void)
+{
+    unsigned char *buf = malloc(TEST_LEN);
+    soak_options opts;
+    soak_result r;
+    pass_log_ctx pc;
+    size_t i;
+
+    if (buf == NULL) {
+        CHECK(0, "malloc failed");
+        return;
+    }
+
+    memset(buf, 0xA5, TEST_LEN);
+    memset(&pc, 0, sizeof pc);
+    memset(&opts, 0, sizeof opts);
+    opts.deadline_us = DEADLINE_US;
+    opts.on_pass = record_pass;
+    opts.pass_ctx = &pc;
+
+    CHECK(soak_run(buf, TEST_LEN, SOAK_MODE_ALL, 0x5EED, &opts, &r) == 0,
+          "soak_run(all) failed");
+    CHECK(r.mismatches == 0, "all: clean buffer reported %llu mismatches",
+          (unsigned long long)r.mismatches);
+
+    /* The deadline is long enough for several full passes over 64 KiB. */
+    CHECK(r.passes >= PATTERN_COUNT, "all: expected >= %d full passes, got %llu",
+          PATTERN_COUNT, (unsigned long long)r.passes);
+
+    /* The first PATTERN_COUNT passes must be the four patterns in order, with
+     * 1-based pass numbers. */
+    CHECK(pc.count >= PATTERN_COUNT, "all: on_pass fired %zu times, want >= %d",
+          pc.count, PATTERN_COUNT);
+    for (i = 0; i < PATTERN_COUNT && i < pc.count; i++) {
+        CHECK(pc.passno[i] == (uint64_t)(i + 1),
+              "all: pass[%zu]=%llu, want %zu", i,
+              (unsigned long long)pc.passno[i], i + 1);
+        CHECK(pc.pattern[i] == (pattern_id)i,
+              "all: pass[%zu] pattern=%s, want %s", i,
+              pattern_name(pc.pattern[i]), pattern_name((pattern_id)i));
+    }
+
+    free(buf);
+}
+
 static void test_shuffle_permutation(void)
 {
     enum { N = 64 };
@@ -177,6 +241,8 @@ static void test_mode_name(void)
           "random name got '%s'", soak_mode_name(SOAK_MODE_RANDOM));
     CHECK(strcmp(soak_mode_name(SOAK_MODE_MIXED), "mixed") == 0,
           "mixed name got '%s'", soak_mode_name(SOAK_MODE_MIXED));
+    CHECK(strcmp(soak_mode_name(SOAK_MODE_ALL), "all") == 0,
+          "all name got '%s'", soak_mode_name(SOAK_MODE_ALL));
 }
 
 static void test_config_defaults(void)
@@ -187,6 +253,7 @@ static void test_config_defaults(void)
     CHECK(cfg.size_mib == 256u, "default size_mib %zu, want 256", cfg.size_mib);
     CHECK(cfg.seconds == 60u, "default seconds %u, want 60", cfg.seconds);
     CHECK(cfg.mode == SOAK_MODE_MIXED, "default mode is not mixed");
+    CHECK(cfg.tick_s == 1u, "default tick_s %u, want 1", cfg.tick_s);
     CHECK(cfg.seed == 24242ull, "default seed %llu, want 24242",
           (unsigned long long)cfg.seed);
 }
@@ -205,11 +272,15 @@ static void test_config_parse(void)
     CHECK(soak_config_parse_line(&cfg, "mode=random",
                                  strlen("mode=random")) == 0,
           "mode=random rejected");
+    CHECK(soak_config_parse_line(&cfg, "tick_s=60",
+                                 strlen("tick_s=60")) == 0,
+          "tick_s=60 rejected");
     CHECK(soak_config_parse_line(&cfg, "seed=999", strlen("seed=999")) == 0,
           "seed=999 rejected");
     CHECK(cfg.size_mib == 1024u, "size_mib %zu, want 1024", cfg.size_mib);
     CHECK(cfg.seconds == 120u, "seconds %u, want 120", cfg.seconds);
     CHECK(cfg.mode == SOAK_MODE_RANDOM, "mode not random");
+    CHECK(cfg.tick_s == 60u, "tick_s %u, want 60", cfg.tick_s);
     CHECK(cfg.seed == 999ull, "seed %llu, want 999",
           (unsigned long long)cfg.seed);
 
@@ -220,6 +291,9 @@ static void test_config_parse(void)
     CHECK(soak_config_parse_line(&cfg, "mode=mixed", strlen("mode=mixed")) == 0,
           "mode=mixed rejected");
     CHECK(cfg.mode == SOAK_MODE_MIXED, "mode not mixed");
+    CHECK(soak_config_parse_line(&cfg, "mode=all", strlen("mode=all")) == 0,
+          "mode=all rejected");
+    CHECK(cfg.mode == SOAK_MODE_ALL, "mode not all");
 }
 
 static void test_config_rejects(void)
@@ -231,6 +305,8 @@ static void test_config_rejects(void)
         "seconds=3601x",
         "mode=backwards",
         "mode=rand0m",
+        "tick_s=",
+        "tick_s=abc",
         "seed=",
         "seed=12x",
     };
@@ -243,7 +319,8 @@ static void test_config_rejects(void)
               "garbage line '%s' should be rejected", lines[i]);
     }
     CHECK(cfg.size_mib == 256u && cfg.seconds == 60u &&
-          cfg.mode == SOAK_MODE_MIXED && cfg.seed == 24242ull,
+          cfg.mode == SOAK_MODE_MIXED && cfg.tick_s == 1u &&
+          cfg.seed == 24242ull,
           "rejection changed a field");
 }
 
@@ -277,6 +354,19 @@ static void test_config_clamp(void)
     CHECK(cfg.seconds == SOAK_CONFIG_SECONDS_MAX,
           "seconds huge clamped to %u, got %u", SOAK_CONFIG_SECONDS_MAX,
           cfg.seconds);
+
+    soak_config_init(&cfg);
+    CHECK(soak_config_parse_line(&cfg, "tick_s=0", strlen("tick_s=0")) == 0,
+          "tick_s=0 rejected");
+    CHECK(cfg.tick_s == SOAK_CONFIG_TICK_S_MIN,
+          "tick_s=0 clamped to %u, got %u", SOAK_CONFIG_TICK_S_MIN,
+          cfg.tick_s);
+    CHECK(soak_config_parse_line(&cfg, "tick_s=999999",
+                                 strlen("tick_s=999999")) == 0,
+          "tick_s huge rejected");
+    CHECK(cfg.tick_s == SOAK_CONFIG_TICK_S_MAX,
+          "tick_s huge clamped to %u, got %u", SOAK_CONFIG_TICK_S_MAX,
+          cfg.tick_s);
 }
 
 static void test_config_load(void)
@@ -285,7 +375,8 @@ static void test_config_load(void)
     const char *body =
         "size_mib=768\n"
         "seconds=30\n"
-        "mode=sequential\n"
+        "mode=all\n"
+        "tick_s=15\n"
         "seed=4242\n"
         "mode=sideways\n";
     int fd = mkstemp(tmpl);
@@ -314,7 +405,8 @@ static void test_config_load(void)
     CHECK(rejected == 1u, "expected 1 rejected line, got %zu", rejected);
     CHECK(cfg.size_mib == 768u, "size_mib %zu, want 768", cfg.size_mib);
     CHECK(cfg.seconds == 30u, "seconds %u, want 30", cfg.seconds);
-    CHECK(cfg.mode == SOAK_MODE_SEQUENTIAL, "mode not sequential");
+    CHECK(cfg.mode == SOAK_MODE_ALL, "mode not all");
+    CHECK(cfg.tick_s == 15u, "tick_s %u, want 15", cfg.tick_s);
     CHECK(cfg.seed == 4242ull, "seed %llu, want 4242",
           (unsigned long long)cfg.seed);
 
@@ -325,6 +417,7 @@ int main(void)
 {
     test_clean_every_mode();
     test_corruption_every_mode();
+    test_mode_all_cycle();
     test_shuffle_permutation();
     test_shuffle_edges();
     test_mode_name();

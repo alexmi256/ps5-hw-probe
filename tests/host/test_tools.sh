@@ -15,6 +15,7 @@ ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 PS5_STATUS="$ROOT/tools/ps5-status.sh"
 RUN="$ROOT/tools/run.sh"
+BURN_IN="$ROOT/tools/burn-in.sh"
 
 failures=0
 
@@ -82,8 +83,30 @@ if [ -e "$tmp/transcripts" ]; then
     fail "run.sh created a transcript directory despite refusing to send"
 fi
 
+# 3. burn-in.sh against a bogus host must exit promptly without hanging. Its
+#    first action is the ps5-status probe, which against 127.0.0.1 reports the
+#    loader closed (exit 2), so burn-in.sh must refuse before touching FTP or
+#    the loader.
+printf 'size_mib=64\nseconds=60\nmode=all\ntick_s=60\n' > "$tmp/burnin.conf"
+
+set +e
+burn_out="$(timeout 20 bash "$BURN_IN" "$tmp/burnin.conf" --host 127.0.0.1 \
+    --poll 1 2>&1)"
+rc=$?
+set -e
+case "$rc" in
+    2|3) : ;;
+    124) fail "burn-in.sh hung past 20s against 127.0.0.1" ;;
+    *)   fail "burn-in.sh exited $rc against 127.0.0.1 (want 2 or 3)" ;;
+esac
+
+case "$burn_out" in
+    *"not ready"*) : ;;
+    *) fail "burn-in.sh refusal message does not explain the console is not ready" ;;
+esac
+
 if [ "$failures" -eq 0 ]; then
-    printf 'tools: ps5-status + run.sh smoke test OK\n'
+    printf 'tools: ps5-status + run.sh + burn-in.sh smoke test OK\n'
     exit 0
 fi
 printf '%d check(s) failed\n' "$failures" >&2
