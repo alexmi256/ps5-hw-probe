@@ -17,9 +17,10 @@ help: ## show this help
 HOST_CC     ?= cc
 HOST_CFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror
 
-check: out/test_patterns out/test_probe ## run host unit tests (no SDK, no console)
+check: out/test_patterns out/test_probe out/test_ram_pattern ## run host unit tests (no SDK, no console)
 	@./out/test_patterns
 	@./out/test_probe
+	@./out/test_ram_pattern
 	@bash tests/host/test_tools.sh
 
 out/test_patterns: tests/host/test_patterns.c common/patterns.c common/patterns.h
@@ -29,6 +30,10 @@ out/test_patterns: tests/host/test_patterns.c common/patterns.c common/patterns.
 out/test_probe: tests/host/test_probe.c common/probe.c common/probe.h
 	@mkdir -p out
 	$(HOST_CC) $(HOST_CFLAGS) -o $@ tests/host/test_probe.c common/probe.c
+
+out/test_ram_pattern: tests/host/test_ram_pattern.c payloads/ram-pattern/src/config.c payloads/ram-pattern/src/config.h
+	@mkdir -p out
+	$(HOST_CC) $(HOST_CFLAGS) -o $@ tests/host/test_ram_pattern.c payloads/ram-pattern/src/config.c
 
 docker-build: ## build the reference build image
 	$(DOCKER) build -t $(IMAGE) docker/
