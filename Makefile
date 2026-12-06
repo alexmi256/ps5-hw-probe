@@ -20,6 +20,7 @@ HOST_CFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror
 check: out/test_patterns out/test_probe ## run host unit tests (no SDK, no console)
 	@./out/test_patterns
 	@./out/test_probe
+	@bash tests/host/test_tools.sh
 
 out/test_patterns: tests/host/test_patterns.c common/patterns.c common/patterns.h
 	@mkdir -p out
