@@ -9,7 +9,8 @@ Third-party code incorporated into this repository, and its attribution.
 `tooling/probes/gpu_submit.cpp`, which is licensed GPL-3.0 (the same licence as
 this repository).
 
-Adapted portions, reimplemented in C11 in `payloads/gpu-smoke/src/main.c`:
+Adapted portions, reimplemented in C11 in `payloads/gpu-smoke/src/main.c` (and
+reused by `payloads/gpu-soak/src/main.c`):
 
 - the 16-byte submission descriptor — `gpu_submit.cpp:20-21`
   (`struct Submission { void *words; uint32_t count; uint8_t flag; uint8_t pad[3]; }`);
