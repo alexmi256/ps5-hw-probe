@@ -70,6 +70,7 @@ HOST=192.168.8.170
 FTP_PORT=2121
 POLL=60
 SIZE_OVERRIDE=
+REGIONS_OVERRIDE=
 SECONDS_OVERRIDE=
 FIRMWARE=${PS5_FIRMWARE:-}
 FORCE=0
@@ -93,6 +94,7 @@ LOG_REMOTE="/data/probe-vram-pattern.log"
 # Defaults for keys a profile omits; these match the payload's own config
 # defaults (payloads/vram-pattern/src/config.h).
 DEF_SIZE_MIB=1
+DEF_REGIONS=1
 DEF_SECONDS=0
 DEF_TICK_S=60
 DEF_VERIFY_EVERY=1
@@ -107,6 +109,7 @@ usage() {
     printf '       %s --check-log FILE [--now EPOCH] [--force]\n' "$PROG"
     printf '  --host H       console address (default %s)\n' "$HOST"
     printf '  --size-mib N   override the profile size_mib for this run\n'
+    printf '  --regions N    override the number of direct-memory regions (1..16)\n'
     printf '  --seconds N    override the profile seconds (0 = single pass)\n'
     printf '  --poll S       poll the remote log every S seconds (default %s)\n' "$POLL"
     printf '  --firmware V   console firmware for the transcript header\n'
@@ -136,6 +139,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --host) HOST=${2:?$PROG: --host needs a value}; shift 2 ;;
         --size-mib) SIZE_OVERRIDE=${2:?$PROG: --size-mib needs a value}; shift 2 ;;
+        --regions) REGIONS_OVERRIDE=${2:?$PROG: --regions needs a value}; shift 2 ;;
         --seconds) SECONDS_OVERRIDE=${2:?$PROG: --seconds needs a value}; shift 2 ;;
         --poll) POLL=${2:?$PROG: --poll needs a value}; shift 2 ;;
         --firmware) FIRMWARE=${2:?$PROG: --firmware needs a value}; shift 2 ;;
@@ -206,9 +210,10 @@ fi
 [ -f "$PROFILE" ] || { printf '%s: no such profile: %s\n' "$PROG" "$PROFILE" >&2; exit 66; }
 [ -r "$PROFILE" ] || { printf '%s: not readable: %s\n' "$PROG" "$PROFILE" >&2; exit 66; }
 
-for flag in --size-mib --seconds --poll; do
+for flag in --size-mib --regions --seconds --poll; do
     case "$flag" in
         --size-mib) val=$SIZE_OVERRIDE ;;
+        --regions) val=$REGIONS_OVERRIDE ;;
         --seconds) val=$SECONDS_OVERRIDE ;;
         --poll) val=$POLL ;;
     esac
@@ -228,6 +233,7 @@ cfg_get() {
 }
 
 SIZE_MIB=${SIZE_OVERRIDE:-$(cfg_get size_mib "$PROFILE" "$DEF_SIZE_MIB")}
+REGIONS=${REGIONS_OVERRIDE:-$(cfg_get regions "$PROFILE" "$DEF_REGIONS")}
 RUN_SECONDS=${SECONDS_OVERRIDE:-$(cfg_get seconds "$PROFILE" "$DEF_SECONDS")}
 TICK_S=$(cfg_get tick_s "$PROFILE" "$DEF_TICK_S")
 VERIFY_EVERY=$(cfg_get verify_every "$PROFILE" "$DEF_VERIFY_EVERY")
@@ -238,6 +244,10 @@ LOG_MODE=$(cfg_get log_mode "$PROFILE" "$DEF_LOG_MODE")
 
 if ! is_uint "$SIZE_MIB" || [ "$SIZE_MIB" -eq 0 ]; then
     printf '%s: size_mib must be a positive integer (got "%s")\n' "$PROG" "$SIZE_MIB" >&2
+    exit 64
+fi
+if ! is_uint "$REGIONS" || [ "$REGIONS" -eq 0 ]; then
+    printf '%s: regions must be a positive integer (got "%s")\n' "$PROG" "$REGIONS" >&2
     exit 64
 fi
 if ! is_uint "$RUN_SECONDS"; then
@@ -268,9 +278,9 @@ fi
 # Effective config, with overrides applied. Printed by --dry-run and uploaded
 # verbatim for a real run.
 effective_config() {
-    printf 'size_mib=%s\nseconds=%s\ntick_s=%s\nverify_every=%s\nseed=%s\ndispatches=%s\ntarget_watts=%s\nlog_mode=%s\n' \
-        "$SIZE_MIB" "$RUN_SECONDS" "$TICK_S" "$VERIFY_EVERY" "$SEED" \
-        "$DISPATCHES" "$TARGET_WATTS" "$LOG_MODE"
+    printf 'size_mib=%s\nregions=%s\nseconds=%s\ntick_s=%s\nverify_every=%s\nseed=%s\ndispatches=%s\ntarget_watts=%s\nlog_mode=%s\n' \
+        "$SIZE_MIB" "$REGIONS" "$RUN_SECONDS" "$TICK_S" "$VERIFY_EVERY" \
+        "$SEED" "$DISPATCHES" "$TARGET_WATTS" "$LOG_MODE"
 }
 
 if [ "$DRY_RUN" -eq 1 ]; then
@@ -309,9 +319,9 @@ if [ "$status_rc" -ne 0 ]; then
 fi
 
 printf '%s: console %s ready\n' "$PROG" "$HOST"
-printf '%s: profile=%s size_mib=%s seconds=%s tick_s=%s verify_every=%s target_watts=%s log_mode=%s poll=%ss\n' \
-    "$PROG" "$(basename "$PROFILE")" "$SIZE_MIB" "$RUN_SECONDS" "$TICK_S" \
-    "$VERIFY_EVERY" "$TARGET_WATTS" "$LOG_MODE" "$POLL"
+printf '%s: profile=%s size_mib=%s regions=%s seconds=%s tick_s=%s verify_every=%s target_watts=%s log_mode=%s poll=%ss\n' \
+    "$PROG" "$(basename "$PROFILE")" "$SIZE_MIB" "$REGIONS" "$RUN_SECONDS" \
+    "$TICK_S" "$VERIFY_EVERY" "$TARGET_WATTS" "$LOG_MODE" "$POLL"
 
 command -v curl >/dev/null 2>&1 \
     || { printf '%s: curl is required for FTP transfer\n' "$PROG" >&2; exit 66; }

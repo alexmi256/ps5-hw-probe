@@ -59,6 +59,10 @@ HOST=192.168.8.170
 FTP_PORT=2121
 POLL=60
 SIZE_OVERRIDE=
+SEGMENTS_OVERRIDE=
+SEGMENT_MIB_OVERRIDE=
+OFFSET_STEP_OVERRIDE=
+RUN_INDEX_OVERRIDE=
 SECONDS_OVERRIDE=
 FIRMWARE=${PS5_FIRMWARE:-}
 FORCE=0
@@ -81,7 +85,10 @@ LOG_REMOTE="/data/probe-ram-soak.log"
 
 # Defaults for keys a profile omits; these match the payload's own config
 # defaults (payloads/ram-soak/src/config.h).
-DEF_SIZE_MIB=256
+DEF_SEGMENTS=1
+DEF_SEGMENT_MIB=2048
+DEF_OFFSET_STEP_MIB=0
+DEF_RUN_INDEX=0
 DEF_SECONDS=60
 DEF_MODE=mixed
 DEF_TICK_S=1
@@ -93,7 +100,11 @@ usage() {
         "$PROG"
     printf '       %s --check-log FILE [--now EPOCH] [--force]\n' "$PROG"
     printf '  --host H       console address (default %s)\n' "$HOST"
-    printf '  --size-mib N   override the profile size_mib for this run\n'
+    printf '  --size-mib N   old spelling for --segment-mib N\n'
+    printf '  --segment-mib N  override the profile segment_mib for this run\n'
+    printf '  --segments N   override the number of RAM segments (1..8)\n'
+    printf '  --offset-step-mib N  rotation step between runs (0..4096)\n'
+    printf '  --run-index N  rotation index; offset = index * step\n'
     printf '  --seconds N    override the profile seconds for this run\n'
     printf '  --poll S       poll the remote log every S seconds (default %s)\n' "$POLL"
     printf '  --firmware V   console firmware for the transcript header\n'
@@ -121,6 +132,10 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --host) HOST=${2:?$PROG: --host needs a value}; shift 2 ;;
         --size-mib) SIZE_OVERRIDE=${2:?$PROG: --size-mib needs a value}; shift 2 ;;
+        --segment-mib) SEGMENT_MIB_OVERRIDE=${2:?$PROG: --segment-mib needs a value}; shift 2 ;;
+        --segments) SEGMENTS_OVERRIDE=${2:?$PROG: --segments needs a value}; shift 2 ;;
+        --offset-step-mib) OFFSET_STEP_OVERRIDE=${2:?$PROG: --offset-step-mib needs a value}; shift 2 ;;
+        --run-index) RUN_INDEX_OVERRIDE=${2:?$PROG: --run-index needs a value}; shift 2 ;;
         --seconds) SECONDS_OVERRIDE=${2:?$PROG: --seconds needs a value}; shift 2 ;;
         --poll) POLL=${2:?$PROG: --poll needs a value}; shift 2 ;;
         --firmware) FIRMWARE=${2:?$PROG: --firmware needs a value}; shift 2 ;;
@@ -191,9 +206,13 @@ fi
 [ -f "$PROFILE" ] || { printf '%s: no such profile: %s\n' "$PROG" "$PROFILE" >&2; exit 66; }
 [ -r "$PROFILE" ] || { printf '%s: not readable: %s\n' "$PROG" "$PROFILE" >&2; exit 66; }
 
-for flag in --size-mib --seconds --poll; do
+for flag in --size-mib --segment-mib --segments --offset-step-mib --run-index --seconds --poll; do
     case "$flag" in
         --size-mib) val=$SIZE_OVERRIDE ;;
+        --segment-mib) val=$SEGMENT_MIB_OVERRIDE ;;
+        --segments) val=$SEGMENTS_OVERRIDE ;;
+        --offset-step-mib) val=$OFFSET_STEP_OVERRIDE ;;
+        --run-index) val=$RUN_INDEX_OVERRIDE ;;
         --seconds) val=$SECONDS_OVERRIDE ;;
         --poll) val=$POLL ;;
     esac
@@ -212,15 +231,27 @@ cfg_get() {
     log_guard_cfg_get "$@"
 }
 
-SIZE_MIB=${SIZE_OVERRIDE:-$(cfg_get size_mib "$PROFILE" "$DEF_SIZE_MIB")}
+SEGMENT_MIB=${SEGMENT_MIB_OVERRIDE:-${SIZE_OVERRIDE:-$(cfg_get segment_mib "$PROFILE" "$(cfg_get size_mib "$PROFILE" "$DEF_SEGMENT_MIB")")}}
+SEGMENTS=${SEGMENTS_OVERRIDE:-$(cfg_get segments "$PROFILE" "$DEF_SEGMENTS")}
+OFFSET_STEP_MIB=${OFFSET_STEP_OVERRIDE:-$(cfg_get offset_step_mib "$PROFILE" "$DEF_OFFSET_STEP_MIB")}
+RUN_INDEX=${RUN_INDEX_OVERRIDE:-$(cfg_get run_index "$PROFILE" "$DEF_RUN_INDEX")}
+SIZE_MIB=$SEGMENT_MIB
 RUN_SECONDS=${SECONDS_OVERRIDE:-$(cfg_get seconds "$PROFILE" "$DEF_SECONDS")}
 MODE=$(cfg_get mode "$PROFILE" "$DEF_MODE")
 TICK_S=$(cfg_get tick_s "$PROFILE" "$DEF_TICK_S")
 SEED=$(cfg_get seed "$PROFILE" "$DEF_SEED")
 LOG_MODE=$(cfg_get log_mode "$PROFILE" "$DEF_LOG_MODE")
 
-if ! is_uint "$SIZE_MIB" || [ "$SIZE_MIB" -eq 0 ]; then
-    printf '%s: size_mib must be a positive integer (got "%s")\n' "$PROG" "$SIZE_MIB" >&2
+if ! is_uint "$SEGMENT_MIB" || [ "$SEGMENT_MIB" -eq 0 ]; then
+    printf '%s: segment_mib must be a positive integer (got "%s")\n' "$PROG" "$SEGMENT_MIB" >&2
+    exit 64
+fi
+if ! is_uint "$SEGMENTS" || [ "$SEGMENTS" -eq 0 ]; then
+    printf '%s: segments must be a positive integer (got "%s")\n' "$PROG" "$SEGMENTS" >&2
+    exit 64
+fi
+if ! is_uint "$OFFSET_STEP_MIB" || ! is_uint "$RUN_INDEX"; then
+    printf '%s: offset_step_mib/run_index must be non-negative integers\n' "$PROG" >&2
     exit 64
 fi
 if ! is_uint "$RUN_SECONDS" || [ "$RUN_SECONDS" -eq 0 ]; then
@@ -235,8 +266,9 @@ fi
 # Effective config, with overrides applied. Printed by --dry-run and uploaded
 # verbatim for a real run.
 effective_config() {
-    printf 'size_mib=%s\nseconds=%s\nmode=%s\ntick_s=%s\nseed=%s\nlog_mode=%s\n' \
-        "$SIZE_MIB" "$RUN_SECONDS" "$MODE" "$TICK_S" "$SEED" "$LOG_MODE"
+    printf 'segments=%s\nsegment_mib=%s\noffset_step_mib=%s\nrun_index=%s\nseconds=%s\nmode=%s\ntick_s=%s\nseed=%s\nlog_mode=%s\n' \
+        "$SEGMENTS" "$SEGMENT_MIB" "$OFFSET_STEP_MIB" "$RUN_INDEX" \
+        "$RUN_SECONDS" "$MODE" "$TICK_S" "$SEED" "$LOG_MODE"
 }
 
 if [ "$DRY_RUN" -eq 1 ]; then
@@ -264,9 +296,10 @@ if [ "$status_rc" -ne 0 ]; then
 fi
 
 printf '%s: console %s ready\n' "$PROG" "$HOST"
-printf '%s: profile=%s size_mib=%s seconds=%s mode=%s tick_s=%s log_mode=%s poll=%ss\n' \
-    "$PROG" "$(basename "$PROFILE")" "$SIZE_MIB" "$RUN_SECONDS" "$MODE" \
-    "$TICK_S" "$LOG_MODE" "$POLL"
+printf '%s: profile=%s segments=%s segment_mib=%s offset_step_mib=%s run_index=%s seconds=%s mode=%s tick_s=%s log_mode=%s poll=%ss\n' \
+    "$PROG" "$(basename "$PROFILE")" "$SEGMENTS" "$SEGMENT_MIB" \
+    "$OFFSET_STEP_MIB" "$RUN_INDEX" "$RUN_SECONDS" "$MODE" "$TICK_S" \
+    "$LOG_MODE" "$POLL"
 
 command -v curl >/dev/null 2>&1 \
     || { printf '%s: curl is required for FTP transfer\n' "$PROG" >&2; exit 66; }

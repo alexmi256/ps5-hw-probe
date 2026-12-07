@@ -72,6 +72,17 @@ static size_t clamp_size_mib(unsigned long long v)
     return (size_t)v;
 }
 
+static unsigned clamp_regions(unsigned long long v)
+{
+    if (v < VRAM_CONFIG_REGIONS_MIN) {
+        return VRAM_CONFIG_REGIONS_MIN;
+    }
+    if (v > VRAM_CONFIG_REGIONS_MAX) {
+        return VRAM_CONFIG_REGIONS_MAX;
+    }
+    return (unsigned)v;
+}
+
 static unsigned clamp_dispatches(unsigned long long v)
 {
     if (v < VRAM_CONFIG_DISPATCHES_MIN) {
@@ -172,6 +183,7 @@ void vram_config_init(vram_config *cfg)
 {
     cfg->requested_size_mib = VRAM_CONFIG_DEFAULT_SIZE_MIB;
     cfg->size_mib = VRAM_CONFIG_DEFAULT_SIZE_MIB;
+    cfg->regions = VRAM_CONFIG_DEFAULT_REGIONS;
     cfg->dispatches = VRAM_CONFIG_DEFAULT_DISPATCHES;
     cfg->seconds = VRAM_CONFIG_DEFAULT_SECONDS;
     cfg->tick_s = VRAM_CONFIG_DEFAULT_TICK_S;
@@ -213,6 +225,13 @@ int vram_config_parse_line(vram_config *cfg, const char *line, size_t len)
         }
         cfg->requested_size_mib = (uint64_t)v;
         cfg->size_mib = clamp_size_mib(v);
+        return 0;
+    }
+    if (key_matches(p, key_end, "regions")) {
+        if (parse_unsigned(val, val_end, &v) != 0) {
+            return -1;
+        }
+        cfg->regions = clamp_regions(v);
         return 0;
     }
     if (key_matches(p, key_end, "dispatches")) {

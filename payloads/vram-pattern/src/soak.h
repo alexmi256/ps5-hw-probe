@@ -22,7 +22,8 @@
 
 typedef struct {
     unsigned seconds;      /* run duration, s; 0 = single pass */
-    unsigned dispatches;   /* submissions in a single pass (seconds == 0) */
+    unsigned regions;      /* separate regions dispatched per round, 1..16 */
+    unsigned dispatches;   /* rounds in a single pass (seconds == 0) */
     unsigned tick_s;       /* seconds between tick records */
     unsigned verify_every; /* verify the full region every N dispatches */
 } vram_soak_config;
@@ -49,8 +50,9 @@ void vram_soak_note_verify(vram_soak_state *state, uint64_t bytes,
 
 /*
  * True once the run has made all the submissions it should. A single pass ends
- * after cfg->dispatches submissions; a timed run ends when now_us has reached
- * the deadline. `now_us` is ignored in single-pass mode.
+ * after cfg->dispatches * regions submissions (one submission per region per
+ * round, so a pass covers every region); a timed run ends when now_us has
+ * reached the deadline. `now_us` is ignored in single-pass mode.
  */
 int vram_soak_done(const vram_soak_state *state, const vram_soak_config *cfg,
                    uint64_t now_us);

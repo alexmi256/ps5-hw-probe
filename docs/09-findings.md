@@ -21,15 +21,20 @@ payloads and are not dated in the source.
 
 ## Summary
 
-| area | strongest result | grade |
-|---|---|---|
-| System RAM (CPU side) | 2 GiB rewritten and verified for one hour: 304,942,678,016 bytes, `pass=141`, `errors=0` | **established** for the allocation tested |
-| VRAM (GPU side) | 32 MiB verified clean for 10 minutes: 14,419 dispatches, 483,821,355,008 bytes, `mismatches=0` | **established** for payload-sized allocations |
-| AGC packet path | one submission with hundreds of `WRITE_DATA` packets stalled inside `sceAgcDriverSubmitDcb`; a second small packet submission returned 0 and never executed | **established** as a failure of the packet design, not a hardware verdict |
-| AGC compute path | 4/4, 8/8 and 14,419/14,419 compute dispatches completed; castation's texture triangle verified 65,536/65,536 pixels | **established** |
-| Thermal | 17 die sensors peaked at 51–53 °C with a 6–7 °C spread and fan at 100 %; cold room did not change time-to-fault | **indicated** that thermal is not the cause |
-| Crash records | `0xa0d0c005` page faults in both directions across two titles, with impossible virtual addresses | **indicated** that the fault is in address translation or the memory holding it |
-| 64 MiB VRAM allocation | `0x80020023`; the ladder fell back to 32 MiB | **unreachable by this method** beyond 32 MiB |
+| area | strongest result | coverage | grade |
+|---|---|---|---|
+| System RAM (CPU side) | 2 GiB rewritten and verified for one hour: 304,942,678,016 bytes, `pass=141`, `errors=0` | 2048 MiB, 12.5 % of 16 GiB | **established** for the allocation tested |
+| VRAM (GPU side) | 32 MiB verified clean for 10 minutes: 14,419 dispatches, 483,821,355,008 bytes, `mismatches=0` | 32 MiB, 0.2 % of a 16 GiB package | **established** for payload-sized allocations |
+| AGC packet path | one submission with hundreds of `WRITE_DATA` packets stalled inside `sceAgcDriverSubmitDcb`; a second small packet submission returned 0 and never executed | n/a (command path) | **established** as a failure of the packet design, not a hardware verdict |
+| AGC compute path | 4/4, 8/8 and 14,419/14,419 compute dispatches completed; castation's texture triangle verified 65,536/65,536 pixels | 32 MiB surface at most (0.2 %) | **established** |
+| Thermal | 17 die sensors peaked at 51–53 °C with a 6–7 °C spread and fan at 100 %; cold room did not change time-to-fault | n/a (whole-die sensors) | **indicated** that thermal is not the cause |
+| Crash records | `0xa0d0c005` page faults in both directions across two titles, with impossible virtual addresses | n/a (title allocations) | **indicated** that the fault is in address translation or the memory holding it |
+| 64 MiB VRAM allocation | `0x80020023`; the ladder fell back to 32 MiB | 32 MiB, 0.2 % | **unreachable by this method** beyond 32 MiB |
+
+Coverage is the window a result actually tested, not a verdict on the package.
+The multi-segment and multi-region payloads added in #56 widen that window but
+have not yet been run on the console; their figures below are the coverage they
+would report, not new hardware results.
 
 ---
 
@@ -41,21 +46,27 @@ GPU's view of it (`01-evidence.md:112-145`).
 
 ### Established
 
-| run | parameters | result | source |
-|---|---|---|---|
-| `ram-soak` 1 h | 2048 MiB, 3600 s, `mode=all`, `tick_s=60` | `bytes=304942678016 verified=304942678016 seconds=3600 pass=141`; `errors=0`; `RESULT: PASS` | #19; `01-evidence.md:119-126` |
-| `ram-soak` 60 s | 256 MiB, 60 s, `mode=mixed` | 40.8 GB, 648 MiB/s, 0 errors | `01-evidence.md:118`; #5 |
-| `ram-pattern` run 1 | 512 MiB, 4 passes, 4 patterns, seed 24242 | 8 GiB of writes verified (512 MiB × 4 × 4), 0 mismatches | `01-evidence.md:114-117`; #4 |
-| `ram-pattern` run 2 | 2048 MiB, 2 passes, 4 patterns, seed 24242 | 16 GiB of writes verified (2048 MiB × 2 × 4), 0 mismatches | `01-evidence.md:117`; #4 |
+| run | parameters | coverage | result | source |
+|---|---|---|---|---|
+| `ram-soak` 1 h | 2048 MiB, 3600 s, `mode=all`, `tick_s=60` | 2048 MiB, 12.5 % | `bytes=304942678016 verified=304942678016 seconds=3600 pass=141`; `errors=0`; `RESULT: PASS` | #19; `01-evidence.md:119-126` |
+| `ram-soak` 60 s | 256 MiB, 60 s, `mode=mixed` | 256 MiB, 1.6 % | 40.8 GB, 648 MiB/s, 0 errors | `01-evidence.md:118`; #5 |
+| `ram-pattern` run 1 | 512 MiB, 4 passes, 4 patterns, seed 24242 | 512 MiB, 3.1 % | 8 GiB of writes verified (512 MiB × 4 × 4), 0 mismatches | `01-evidence.md:114-117`; #4 |
+| `ram-pattern` run 2 | 2048 MiB, 2 passes, 4 patterns, seed 24242 | 2048 MiB, 12.5 % | 16 GiB of writes verified (2048 MiB × 2 × 4), 0 mismatches | `01-evidence.md:117`; #4 |
 
 The one-hour run is the one that carries weight: the whole 2 GiB buffer was
 rewritten and re-verified through all four patterns for an hour, with the byte
 counter and the completed-pass counter both printed (`01-evidence.md:121-126`;
 #19). `pass` counts only sweeps the payload judged complete; `bytes` includes
 the work in the final, deadline-cut sweep
-(`payloads/ram-soak/src/soak.c:324-345`), so the two counters are not expected
+(`payloads/ram-soak/src/soak.c`), so the two counters are not expected
 to be exact multiples of each other. No recorded console run has reported a
 single mismatched word on the CPU side.
+
+Every row above is a **12.5 %-or-less window**, and all of them sit at the start
+of the allocator's address space. `ram-soak` now accepts `segments` (1..8) and
+`segment_mib` (1..4096) and reports `coverage_mib=` / `coverage_pct=`; the
+`ram-soak-1h-full.conf` profile would cover 8192 MiB (50.0 %) if all four
+segments are obtained. Those multi-segment runs are not yet in this table.
 
 ### Indicated
 
@@ -70,11 +81,19 @@ single mismatched word on the CPU side.
 ### Unreachable by this method
 
 - Only memory the payload can allocate is tested. The recorded 2 GiB is 12.5 %
-  of a 16 GiB console (`configs/README.md:63-71`).
-- `ram-pattern` clamps `size_mib` to 2048 (`payloads/ram-pattern/src/config.h:22`).
-  `ram-soak` permits up to 8192 (`payloads/ram-soak/src/config.h:25`), but the
-  recorded run allocated 2048 MiB, and the operating system may refuse a larger
-  single allocation.
+  of a 16 GiB console (`configs/README.md`, "Memory coverage").
+- The new multi-segment path raises the ceiling only to what the operating
+  system will hand out: four 2048 MiB segments (8192 MiB, 50.0 %) at most from
+  `ram-soak-1h-full.conf`, and only if all four allocations succeed. A segment
+  the OS refuses is recorded and the run covers less; it is never a 100 %
+  result.
+- `ram-pattern` clamps `size_mib` to 2048 (`payloads/ram-pattern/src/config.h`).
+  `ram-soak` now clamps `segment_mib` to 4096 and `segments` to 8, but the
+  recorded runs above all used a single 2048 MiB region.
+- Offset rotation (`offset_step_mib`, `run_index`) moves the start of each
+  allocation between runs, so successive clean runs need not land on the same
+  pages. It does not give the payload a physical address or reach memory the OS
+  keeps.
 - The tests address virtual memory. They cannot read physical addresses, the
   memory controller's own state, or the pages that hold GPU page tables and
   descriptors.
@@ -87,23 +106,31 @@ single mismatched word on the CPU side.
 compute shader, fences on a GPU-written completion marker, then verifies every
 32-bit word from the CPU (`02-architecture.md:86-186`). Each dispatch rotates
 the pattern seed and rewrites the CPU prefill, so an earlier round cannot satisfy
-a later one (`payloads/vram-pattern/src/main.c:26-43`, `511-548`).
+a later one (`payloads/vram-pattern/src/main.c`).
 
 ### Established
 
-| run | parameters | result | source |
-|---|---|---|---|
-| single dispatch | 1 MiB | `fence_us=1117 mismatches=0`; `RESULT: PASS` | #35 |
-| single dispatch | 4 MiB | `fence_us=1112 mismatches=0`; `RESULT: PASS` | #35 |
-| four dispatches | 1 MiB each, re-seeded each round | `dispatches=4 completed=4 mismatches=0 submit_errors=0 fence_timeout=0` | #35 |
-| baseline | 8 dispatches × 4 MiB | `completed=8 mismatches=0`, fence flat at **1114–1121 µs**, 32 MiB written and verified in total | #38, baseline comment |
-| size sweep | 8, 16, 32 MiB | all allocated; `mismatches=0`; fences 2229, 1119 and 2254 µs respectively | #38, size-sweep comment |
-| 64 MiB request | one dispatch | allocation `rc=0x80020023`; ladder fell back to 32 MiB; `fence_us=3270 mismatches=0` | #38, size-sweep comment |
-| 10-minute soak | 32 MiB, `verify_every=1`, every dispatch verified | `dispatches=14419 bytes=483821355008 verified_bytes=483821355008 seconds=600 throughput_mib_s=769 mismatches=0`; `RESULT: PASS` | #38, soak comment |
+| run | parameters | coverage | result | source |
+|---|---|---|---|---|
+| single dispatch | 1 MiB | 1 MiB, 0.006 % of a 16 GiB package | `fence_us=1117 mismatches=0`; `RESULT: PASS` | #35 |
+| single dispatch | 4 MiB | 4 MiB, 0.02 % | `fence_us=1112 mismatches=0`; `RESULT: PASS` | #35 |
+| four dispatches | 1 MiB each, re-seeded each round | 1 MiB, 0.006 % | `dispatches=4 completed=4 mismatches=0 submit_errors=0 fence_timeout=0` | #35 |
+| baseline | 8 dispatches × 4 MiB | 4 MiB, 0.02 % | `completed=8 mismatches=0`, fence flat at **1114–1121 µs**, 32 MiB written and verified in total | #38, baseline comment |
+| size sweep | 8, 16, 32 MiB | 8/16/32 MiB, 0.05/0.1/0.2 % | all allocated; `mismatches=0`; fences 2229, 1119 and 2254 µs respectively | #38, size-sweep comment |
+| 64 MiB request | one dispatch | 32 MiB actually allocated, 0.2 % | allocation `rc=0x80020023`; ladder fell back to 32 MiB; `fence_us=3270 mismatches=0` | #38, size-sweep comment |
+| 10-minute soak | 32 MiB, `verify_every=1`, every dispatch verified | 32 MiB, 0.2 % | `dispatches=14419 bytes=483821355008 verified_bytes=483821355008 seconds=600 throughput_mib_s=769 mismatches=0`; `RESULT: PASS` | #38, soak comment |
 
 The 32 MiB soak wrote and read back 483,821,355,008 bytes (about 484 GB) in
 14,419 sequential submissions with zero mismatches. That is the strongest
-GPU-side memory result in the repository.
+GPU-side memory result in the repository — inside a 32 MiB window, which is
+0.2 % of a 16 GiB package.
+
+`vram-pattern` now accepts `regions` (1..16) and allocates that many separate
+`size_mib` regions, reporting `regions=<obtained>/<requested>` and
+`coverage_mib=`. `vram-multi-region-10m.conf` (8 × 32 MiB = 256 MiB, 1.6 % of
+16 GiB by arithmetic) is the run that would answer whether the 32–64 MiB wall
+is per allocation or global. That console run is **not yet recorded**; the
+figures in this table remain single-region results.
 
 ### Indicated
 
@@ -120,7 +147,12 @@ GPU-side memory result in the repository.
 
 - Everything above 32 MiB of payload-allocated direct memory. The observed
   `0x80020023` on a 64 MiB request puts title-scale allocation out of reach
-  without a different delivery path (#38).
+  without a different delivery path (#38). The multi-region path can raise the
+  aggregate to 16 × 64 MiB if the allocator allows it, but each region is still
+  a payload-sized direct-memory allocation, not a title's resource heap.
+- A payload does not know the VRAM total, so its summaries print
+  `coverage_mib=` without a `coverage_pct=`. The percentage figures in this
+  table use a 16 GiB package denominator only for comparison, and say so.
 - The title's render-target, presentation and VideoOut path. `vram-pattern`
   exercises a compute dispatch into its own allocation, not the buffers a game
   presents.
@@ -328,7 +360,7 @@ current tests bound it; they do not separate it.
 
 | question | what the evidence already says | evidence that would separate it |
 |---|---|---|
-| **Bad system RAM backing a GPU-mapped buffer** (including page tables/descriptors) | CPU fill/verify is clean over 2 GiB (#19); GPU compute fill/verify is clean over 32 MiB for ten minutes (#38). But page tables are not cells (`01-evidence.md:128-145`). | Verify the memory that actually holds GPU page tables and descriptors, not just payload buffers. Correlate a fault VA with a physical page. Show corruption following a physical page across allocations, or a CPU pattern failure in the allocator's table pages. A title-scale allocation through a native app would also reach memory the payload cannot. |
+| **Bad system RAM backing a GPU-mapped buffer** (including page tables/descriptors) | CPU fill/verify is clean over 2 GiB (12.5 %; #19); GPU compute fill/verify is clean over 32 MiB (0.2 %) for ten minutes (#38). But page tables are not cells (`01-evidence.md:128-145`). | Verify the memory that actually holds GPU page tables and descriptors, not just payload buffers. Correlate a fault VA with a physical page. Show corruption following a physical page across allocations, or a CPU pattern failure in the allocator's table pages. A title-scale allocation through a native app would also reach memory the payload cannot. |
 | **GPU address translation** (page tables, descriptors, or the memory holding them) | Faults occur in both directions, the raw word is stable per direction, one VA is 69,412 GiB, and `REMAP err:0` (`01-evidence.md:36-70`). The compute path translates 32 MiB correctly (#38). | Inject a deliberately bad descriptor or page-table entry and compare its fault with the games' fault. Dump and compare page-table entries for a fault VA. Run a GPU-side pattern over the exact buffer and VA a title used, at title scale. A known-good console would show whether the same page-table state faults. |
 | **Driver/ring defect** | 14,419 compute submissions completed in ten minutes with no fault (#38). The old packet path dropped/stalled on a second submission (#33), and the games crash independent of workload intensity (`01-evidence.md:99-108`; `06-investigation-log.md:156-171`). | Reproduce the games' submission sequence, or run a native title under instrumentation, and capture the ring/suspend state at the fault. Run the 1-hour/8-hour compute soak to see whether sustained traffic alone eventually stalls. Compare driver return codes and suspend-point state on a known-good console. |
 
@@ -347,9 +379,14 @@ a **title-like submission sequence** points at the driver/ring.
   submissions" on the packet path, but the compute path has now supplied the
   sustained-submission evidence instead.
 - `ram-pattern` has no run above 2 GiB. Its clamp is 2048 MiB
-  (`payloads/ram-pattern/src/config.h:22`), so a 4 GiB run requires a code or
-  configuration change, and the operating system may still refuse one
-  allocation.
+  (`payloads/ram-pattern/src/config.h`), so a 4 GiB run requires a code or
+  configuration change. `ram-soak`'s multi-segment profiles are the intended
+  route past that single-allocation window and have not been run on the console
+  yet.
+- The multi-segment RAM (`ram-soak-1h-full.conf`, 4 × 2048 MiB) and
+  multi-region VRAM (`vram-multi-region-10m.conf`, 8 × 32 MiB) profiles are
+  implemented and host-tested but have **no console transcript**. They need a
+  run before their coverage figures can move out of this section.
 
 ---
 
@@ -357,7 +394,8 @@ a **title-like submission sequence** points at the driver/ring.
 
 - It does not claim the console's RAM or VRAM is healthy. It claims the tested
   allocations returned the bytes written to them, on the CPU side and on the
-  GPU compute path.
+  GPU compute path. Every result is bounded by the coverage figure next to it;
+  a clean 12.5 % or 0.2 % window does not exonerate the rest of the package.
 - It does not claim the crashes are explained. The crash records point at
   address translation; the payloads have not reproduced that fault.
 - It does not override the chronological record or the run book. Where an older

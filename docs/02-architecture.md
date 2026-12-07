@@ -76,6 +76,39 @@ RESULT: FAIL 3 errors
 `first=` carries the offending address so a failure can be compared across runs.
 Addresses that move are corruption; an address that repeats is a code path.
 
+### Coverage (issue #56)
+
+A clean run is a statement about a window, not about the package. The payloads
+therefore report the window on every summary:
+
+- `ram-soak` obtains `segments` (1..8) separate regions of `segment_mib`
+  (1..4096 MiB) each and cycles the patterns across all of them under one
+  deadline. Its summary carries `segments=<obtained>/<requested>`,
+  `coverage_mib=` and `coverage_pct=` against a 16 GiB (16384 MiB) denominator.
+  A segment that cannot be allocated is recorded with its `alloc=` code and the
+  run continues over the segments that did succeed.
+- `vram-pattern` obtains `regions` (1..16) separate direct-memory allocations
+  of `size_mib` each, dispatches one at a time round-robin, and reports
+  `regions=<obtained>/<requested> coverage_mib=`. It deliberately does **not**
+  print `coverage_pct=`: a payload does not know the console's VRAM total, and a
+  made-up denominator is worse than an honest numerator.
+- `ram-soak` also accepts `offset_step_mib` and `run_index`. The allocation is
+  `segment_mib + offset` and the verified suffix starts at
+  `offset = run_index * offset_step_mib` MiB, so successive runs can touch
+  different pages of a reused large block. The prefix is clamped so the request
+  never exceeds 8192 MiB, and a refused rotated request falls back to offset 0
+  with an explicit record.
+
+What this reaches is exactly the memory the operating system hands to the
+process, at the sizes and count the allocator permits. What it cannot reach:
+physical addresses, firmware and kernel memory, the pages holding GPU page
+tables and descriptors, a title's own resource heap, or the whole 16 GiB. The
+multi-segment and multi-region profiles widen the window — up to 50 % of RAM
+in the 1-hour full profile and up to 1 GiB of payload-allocated direct memory at
+the configured maxima — but they do not turn a clean run into a whole-memory
+verdict. `docs/09-findings.md`
+quotes the coverage next to every result for that reason.
+
 ### Bounded by default
 
 `--seconds` and `--passes` both default to something that finishes in under two
@@ -140,20 +173,26 @@ submission never executed. A compute shader dispatched from a payload is proven
 on this console — castation's `gpu-triangle.elf` verified 65 536 pixels
 (`GPU_TEXTURED_TRIANGLE_CONFIRMED`) — so `vram-pattern` is built on it.
 
-- **One submission in flight.** `submit` → `suspend` → bounded fence, then a
-  CPU verify when one is due; never more than one submission in flight. With
-  `seconds=0` (the default) the run is one pass of `dispatches` submissions
+- **One submission in flight; one region at a time.** `regions` (default 1,
+  clamp 1..16) separate direct-memory regions of `size_mib` are allocated and
+  dispatched round-robin, so a round covers every obtained region once. Each
+  region is requested at exactly `size_mib` (no ladder fallback) so a refusal is
+  visible as that region's return code; the regions that did allocate continue.
+  The CPU prefill is rewritten before every dispatch and the whole region
+  written is verified, so a dispatch that does nothing cannot be masked by the
+  one before it. `seconds=0` (the default) is one pass of `dispatches` rounds
   (default 1, clamp 1..8). With `seconds>0` it keeps dispatching for that many
-  seconds, verifying the whole region every `verify_every` dispatches (default
-  1, clamp 1..1024) and always after the last one. The CPU prefill is rewritten
-  before every dispatch so a dispatch that does nothing cannot be masked by the
-  one before it.
+  seconds, verifying the region just written every `verify_every` dispatches
+  (default 1, clamp 1..1024) and always after the last one.
 - **Size is measurable, not silently assumed safe.** `size_mib` defaults to 1
   and is clamped to 1..64. The log keeps `requested_size_mib` separately from
   the effective value; a request above 32 MiB also writes a warning record
   naming castation's `gpu_memory.cpp`, which found 32 MiB timed out on every
   submission with the dispatch held identical. A failure there is expected and
-  is reported as such, rather than clamped down to a size that hides it.
+  is reported as such, rather than clamped down to a size that hides it. The
+  aggregate summary records `regions=<obtained>/<requested>` and
+  `coverage_mib=`; there is no `coverage_pct=` because a payload does not know
+  the VRAM total.
 - **Seed rotation.** The 32-bit seed handed to the shader is the folded base
   seed plus the 0-based dispatch index. A soak therefore writes a different
   pattern every submission, so a stale value left behind by an earlier dispatch
@@ -164,15 +203,17 @@ on this console — castation's `gpu-triangle.elf` verified 65 536 pixels
   permuted write visible; a constant fill verifies clean under an address
   permutation. `groups` is `ceil(words / 64)` — 4096 groups for 1 MiB.
 - **Record shape.** Each dispatch writes
-  `dispatch=<n> groups=<n> size_mib=<n> submit=<rc> suspend=<rc>
-  fence_us=<n> verified=<0|1> mismatches=<n>`. A verified dispatch that found
-  mismatches is followed by the first eight bad byte offsets with
-  `expected=`/`got=` and a 16-bucket mismatch histogram over the region; the
-  final verify always writes one. `log_every=N` samples the per-dispatch
-  records and the summary records `sampled=1/N`; the last dispatch is always
-  written (`docs/03-conventions.md`, "Log budget"). The CPU prefill is the
-  complement of the expected pattern, so every untouched word is a mismatch
-  rather than a coincidence.
+  `dispatch=<n> region=<r> groups=<n> size_mib=<n> submit=<rc> suspend=<rc>
+  fence_us=<n> verified=<0|1> mismatches=<n>`. Each region also gets a final
+  `region=<r> alloc=0x… map=0x… obtained_mib=<n> mismatches=<n>` record, so a
+  refused region names its error code instead of disappearing. A verified
+  region that found mismatches is followed by the first eight bad byte offsets
+  with `expected=`/`got=` and a 16-bucket mismatch histogram; the final verify
+  writes one. `log_every=N` samples the per-dispatch records and the summary
+  records `sampled=1/N`; the last dispatch is always written
+  (`docs/03-conventions.md`, "Log budget"). The CPU prefill is the complement of
+  the expected pattern, so every untouched word is a mismatch rather than a
+  coincidence.
 - **Soak records.** A run writes `tick elapsed_s=<n> dispatches=<n> bytes=<n>
   mismatches=<n>` every `tick_s` (default 60), then a final
   `soak=size_mib=<n> dispatches=<n> bytes=<n> verified_bytes=<n> seconds=<n>
@@ -425,7 +466,11 @@ Three pieces implement that contract (`common/gpu.c`, `common/gpu-lifecycle.c`):
    the payload requests `size_mib` and then descends (requested, then halves,
    down to 4 MiB) until `sceKernelAllocateMainDirectMemory` succeeds, recording
    `alloc size_mib=<n> rc=<code>` for every attempt. It refuses with
-   `RESULT: SKIP` only if even 4 MiB is refused.
+   `RESULT: SKIP` only if even 4 MiB is refused. `vram-frame-soak` and
+   `gpu-soak` use this ladder. `vram-pattern` deliberately does not for its
+   pattern regions: a ladder fallback would hide whether the 32–64 MiB wall is
+   per allocation or global, so each of its `regions` is requested at exactly
+   `size_mib` and a refusal is reported with its code.
 
 **Teardown.** After using AGC, and only once the GPU is known idle, the
 payload resolves whichever of `sceAgcShutdown`, `sceAgcDriverShutdown` and

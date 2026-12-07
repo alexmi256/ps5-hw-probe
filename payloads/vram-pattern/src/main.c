@@ -9,9 +9,11 @@
  * dispatched from a payload is proven to work on this console (castation's
  * gpu-triangle.elf: 65536 verified pixels), so this payload uses that path:
  *
- *   1. allocate `size_mib` (1..4 MiB) of direct memory and map it;
- *   2. CPU-fill the region with the complement of the expected pattern, so a
- *      word the GPU does not write is unmistakably a mismatch;
+ *   1. allocate up to `regions` (1..16) separate `size_mib` regions of direct
+ *      memory and map each; a refused region is recorded and the rest continue;
+ *   2. CPU-fill the region being dispatched with the complement of the
+ *      expected pattern, so a word the GPU does not write is unmistakably a
+ *      mismatch;
  *   3. dispatch a 64-thread-per-group compute shader that reads a base address,
  *      a 32-bit pattern seed and a word count from a parameter block and
  *      writes seed + index into every word;
@@ -25,8 +27,8 @@
  *
  * Each dispatch records
  *
- *   dispatch=<n> groups=<n> size_mib=<n> submit=<rc> suspend=<rc> \
- *       fence_us=<n> verified=<0|1> mismatches=<n>
+ *   dispatch=<n> region=<r> groups=<n> size_mib=<n> submit=<rc> \
+ *       suspend=<rc> fence_us=<n> verified=<0|1> mismatches=<n>
  *
  * A verified dispatch that found mismatches is followed by the first eight bad
  * offsets with expected/got and a 16-bucket histogram of the whole region; the
@@ -90,7 +92,7 @@
 #include "vram.h"
 
 #define CONFIG_PATH "/data/ps5-hw-probe/vram-pattern.conf"
-#define VERSION "0.3.0"
+#define VERSION "0.4.0"
 
 /* 16 KiB alignment, matching gpu-smoke's reference allocation. */
 #define ALIGNMENT 0x4000u
@@ -263,6 +265,34 @@ static size_t build_commands(uint32_t *w, uintptr_t code, uintptr_t params,
     return (size_t)(w - start);
 }
 
+typedef struct {
+    int64_t offset;     /* direct-memory allocation offset */
+    void *base;         /* CPU mapping */
+    size_t bytes;       /* allocated and mapped bytes */
+    size_t used_mib;    /* MiB this region contributes to coverage */
+    unsigned alloc_rc;  /* sceKernelAllocateMainDirectMemory result */
+    unsigned map_rc;    /* sceKernelMapDirectMemory result */
+    unsigned long groups;
+    uint64_t mismatches; /* words this region failed, accumulated */
+} region_slot;
+
+static void release_regions(region_slot *regions, unsigned count)
+{
+    unsigned i;
+
+    for (i = 0; i < count; i++) {
+        if (regions[i].base != NULL) {
+            (void)sceKernelMunmap(regions[i].base, regions[i].bytes);
+            regions[i].base = NULL;
+        }
+        if (regions[i].alloc_rc == 0 && regions[i].offset >= 0) {
+            (void)sceKernelReleaseDirectMemory(regions[i].offset,
+                                               regions[i].bytes);
+            regions[i].offset = -1;
+        }
+    }
+}
+
 int main(void)
 {
     vram_config cfg;
@@ -273,12 +303,12 @@ int main(void)
     const char *skip;
     uint64_t state = 0;
     int init_rc;
-    int64_t surface_offset = -1;
+    region_slot regions[VRAM_MAX_REGIONS];
+    unsigned usable[VRAM_MAX_REGIONS];
+    unsigned regions_obtained = 0;
+    uint64_t covered_mib = 0;
     int64_t control_offset = -1;
-    void *surface = NULL;
     void *control = NULL;
-    size_t surface_bytes = 0;
-    size_t used_mib = 0;
     vram_params *params = NULL;
     uint32_t fill_seed = 0;
     unsigned long groups = 0;
@@ -291,7 +321,9 @@ int main(void)
     vram_soak_config soak_cfg;
     vram_soak_state soak_state;
     uint64_t run_start_us = 0;
+    uint64_t single_pass_submissions = 0;
     struct timespec start_ts;
+    unsigned r;
 
     /* The log mode comes from the config, so the config is read first. A
      * config we cannot read is reported in a normal append-mode log. */
@@ -306,20 +338,22 @@ int main(void)
     if (probe_open_mode("vram-pattern", VERSION, cfg.log_mode) != 0) {
         return 1;
     }
-    probe_record("config=size_mib=%lu requested_size_mib=%llu dispatches=%u "
-                 "seconds=%u tick_s=%u verify_every=%u seed=%lu "
+    probe_record("config=size_mib=%lu requested_size_mib=%llu regions=%u "
+                 "dispatches=%u seconds=%u tick_s=%u verify_every=%u seed=%lu "
                  "fence_timeout_ms=%u init_timeout_ms=%u teardown_call=%u "
                  "log_every=%u log_mode=%s rejected=%lu",
                  (unsigned long)cfg.size_mib,
-                 (unsigned long long)cfg.requested_size_mib, cfg.dispatches,
-                 cfg.seconds, cfg.tick_s, cfg.verify_every,
+                 (unsigned long long)cfg.requested_size_mib, cfg.regions,
+                 cfg.dispatches, cfg.seconds, cfg.tick_s, cfg.verify_every,
                  (unsigned long)cfg.seed, cfg.fence_timeout_ms,
                  cfg.init_timeout_ms, cfg.teardown_call, cfg.log_every,
                  probe_log_mode_name(cfg.log_mode),
                  (unsigned long)rejected);
-    probe_record("requested=%llu effective_mib=%lu",
+    probe_record("requested=%llu effective_mib=%lu regions=%u "
+                 "requested_total_mib=%llu",
                  (unsigned long long)cfg.requested_size_mib,
-                 (unsigned long)cfg.size_mib);
+                 (unsigned long)cfg.size_mib, cfg.regions,
+                 (unsigned long long)cfg.requested_size_mib * cfg.regions);
     if (cfg.requested_size_mib > VRAM_CONFIG_CASTATION_TIMEOUT_MIB) {
         probe_record("warning=size_over_32 requested_mib=%llu "
                      "effective_mib=%lu reference=castation/gpu_memory.cpp "
@@ -409,41 +443,83 @@ int main(void)
         return probe_result(-1, "AGC init refused 0x%08x", (unsigned)init_rc);
     }
 
-    /* 3. Allocate and map the pattern surface. Protection 0x33, type 0x0c.
-     * The allocation ladder descends from the requested size, so a refused
-     * region degrades instead of failing outright. */
-    {
-        gpu_alloc alloc;
-
-        if (gpu_alloc_ladder(cfg.size_mib, ALIGNMENT, 0x0c, &alloc) != 0) {
-            gpu_teardown_and_clear(agc, driver, cfg.teardown_call);
-            return probe_result(-1, "surface allocation refused at %lu MiB",
-                                (unsigned long)cfg.size_mib);
-        }
-        surface_offset = alloc.offset;
-        surface_bytes = alloc.bytes;
-        used_mib = alloc.size_mib;
-        probe_record("surface=allocate=ok size_mib=%lu offset=0x%llx",
-                     (unsigned long)used_mib,
-                     (unsigned long long)surface_offset);
+    memset(regions, 0, sizeof regions);
+    for (r = 0; r < cfg.regions; r++) {
+        regions[r].offset = -1;
+        regions[r].map_rc = 0xffffffffu;
     }
-    {
-        int map_rc = sceKernelMapDirectMemory(&surface, surface_bytes, 0x33, 0,
-                                              surface_offset, ALIGNMENT);
 
-        probe_record("surface=map=0x%08x address=0x%llx", (unsigned)map_rc,
-                     (unsigned long long)(uintptr_t)surface);
-        if (map_rc != 0 || surface == NULL) {
-            (void)sceKernelReleaseDirectMemory(surface_offset, surface_bytes);
-            gpu_teardown_and_clear(agc, driver, cfg.teardown_call);
-            return probe_result(-1, "surface map failed 0x%08x",
-                                (unsigned)(map_rc != 0 ? map_rc : -1));
+    /* 3. Allocate and map `regions` separate pattern surfaces. Each region is
+     * requested at exactly `size_mib`: the point of the multi-region run is to
+     * see whether the 32-64 MiB wall is per allocation or global, so a silent
+     * ladder fallback would hide the boundary. A refusal is recorded with its
+     * return code and the regions that did succeed are kept. */
+    for (r = 0; r < cfg.regions; r++) {
+        region_slot *slot = &regions[r];
+        const size_t bytes = cfg.size_mib * 1024u * 1024u;
+        int alloc_rc;
+        int map_rc;
+
+        alloc_rc = sceKernelAllocateMainDirectMemory(bytes, ALIGNMENT, 0x0c,
+                                                     &slot->offset);
+        slot->alloc_rc = (unsigned)alloc_rc;
+        probe_record("region=%u allocate=0x%08x requested_mib=%lu offset=0x%llx",
+                     r, slot->alloc_rc, (unsigned long)cfg.size_mib,
+                     (unsigned long long)slot->offset);
+        if (alloc_rc != 0) {
+            continue;
         }
+        slot->bytes = bytes;
+        slot->used_mib = cfg.size_mib;
+
+        map_rc = sceKernelMapDirectMemory(&slot->base, bytes, 0x33, 0,
+                                          slot->offset, ALIGNMENT);
+        slot->map_rc = (unsigned)map_rc;
+        probe_record("region=%u map=0x%08x address=0x%llx", r, slot->map_rc,
+                     (unsigned long long)(uintptr_t)slot->base);
+        if (map_rc != 0 || slot->base == NULL) {
+            (void)sceKernelReleaseDirectMemory(slot->offset, bytes);
+            slot->offset = -1;
+            slot->base = NULL;
+            continue;
+        }
+
+        slot->groups = vram_dispatch_groups(bytes);
+        if (slot->groups == 0 || slot->groups > UINT32_MAX) {
+            probe_record("region=%u dispatch=refused groups=%lu", r,
+                         slot->groups);
+            (void)sceKernelMunmap(slot->base, bytes);
+            (void)sceKernelReleaseDirectMemory(slot->offset, bytes);
+            slot->offset = -1;
+            slot->base = NULL;
+            continue;
+        }
+
+        usable[regions_obtained] = r;
+        regions_obtained++;
+        covered_mib += (uint64_t)cfg.size_mib;
     }
+
+    if (regions_obtained == 0) {
+        vram_summary empty;
+        char line[512];
+
+        memset(&empty, 0, sizeof empty);
+        empty.regions_requested = cfg.regions;
+        empty.size_mib = cfg.size_mib;
+        empty.log_every = cfg.log_every;
+        if (vram_format_summary(line, sizeof line, &empty) >= 0) {
+            probe_record("%s", line);
+        }
+        gpu_teardown_and_clear(agc, driver, cfg.teardown_call);
+        return probe_result(-1, "surface allocation refused at %lu MiB x %u",
+                            (unsigned long)cfg.size_mib, cfg.regions);
+    }
+    groups = regions[usable[0]].groups;
 
     /* 4. Allocate and map the control region (shader, parameters, marker and
-     * command buffer). Kept out of the surface so the whole surface is
-     * pattern and the verifier needs no exclusions. */
+     * command buffer). Kept out of the pattern regions so the whole of each
+     * region is pattern and the verifier needs no exclusions. */
     {
         int alloc_rc = sceKernelAllocateMainDirectMemory(
             CONTROL_BYTES, ALIGNMENT, 0x0c, &control_offset);
@@ -452,8 +528,7 @@ int main(void)
                      (unsigned)alloc_rc, (unsigned long long)control_offset,
                      (unsigned long)CONTROL_BYTES);
         if (alloc_rc != 0) {
-            (void)sceKernelMunmap(surface, surface_bytes);
-            (void)sceKernelReleaseDirectMemory(surface_offset, surface_bytes);
+            release_regions(regions, cfg.regions);
             gpu_teardown_and_clear(agc, driver, cfg.teardown_call);
             return probe_result(-1, "control allocation failed 0x%08x",
                                 (unsigned)alloc_rc);
@@ -466,8 +541,7 @@ int main(void)
         probe_record("control=map=0x%08x address=0x%llx", (unsigned)map_rc,
                      (unsigned long long)(uintptr_t)control);
         if (map_rc != 0 || control == NULL) {
-            (void)sceKernelMunmap(surface, surface_bytes);
-            (void)sceKernelReleaseDirectMemory(surface_offset, surface_bytes);
+            release_regions(regions, cfg.regions);
             (void)sceKernelReleaseDirectMemory(control_offset, CONTROL_BYTES);
             gpu_teardown_and_clear(agc, driver, cfg.teardown_call);
             return probe_result(-1, "control map failed 0x%08x",
@@ -475,15 +549,13 @@ int main(void)
         }
     }
 
-    /* 5. Copy the embedded shader into the control region and fill the
-     * parameter block. One word per 64-thread group, so the dispatch covers
-     * exactly surface_bytes / 4 words. */
+    /* 5. Copy the embedded shader into the control region. One word per
+     * 64-thread group, so the dispatch covers a whole region. */
     code_bytes = (size_t)(vram_shader_end - vram_shader_start);
     probe_record("shader=bytes=%lu builder=llvm-mc-18",
                  (unsigned long)code_bytes);
     if (code_bytes == 0 || code_bytes > PARAM_OFFSET - CODE_OFFSET) {
-        (void)sceKernelMunmap(surface, surface_bytes);
-        (void)sceKernelReleaseDirectMemory(surface_offset, surface_bytes);
+        release_regions(regions, cfg.regions);
         (void)sceKernelMunmap(control, CONTROL_BYTES);
         (void)sceKernelReleaseDirectMemory(control_offset, CONTROL_BYTES);
         gpu_teardown_and_clear(agc, driver, cfg.teardown_call);
@@ -492,45 +564,43 @@ int main(void)
     memcpy((unsigned char *)control + CODE_OFFSET, vram_shader_start,
            code_bytes);
 
-    groups = vram_dispatch_groups(surface_bytes);
-    if (groups == 0 || groups > UINT32_MAX) {
-        (void)sceKernelMunmap(surface, surface_bytes);
-        (void)sceKernelReleaseDirectMemory(surface_offset, surface_bytes);
-        (void)sceKernelMunmap(control, CONTROL_BYTES);
-        (void)sceKernelReleaseDirectMemory(control_offset, CONTROL_BYTES);
-        gpu_teardown_and_clear(agc, driver, cfg.teardown_call);
-        return probe_result(-1, "surface size cannot be dispatched");
-    }
     params = (vram_params *)((unsigned char *)control + PARAM_OFFSET);
-    params->base = (uint64_t)(uintptr_t)surface;
-    params->seed = fill_seed;
-    params->count = (uint32_t)(surface_bytes / sizeof(uint32_t));
-    probe_record("dispatch_plan groups=%lu words=%u threads_per_group=%u "
-                 "seconds=%u tick_s=%u verify_every=%u log_every=%u",
-                 groups, params->count, (unsigned)VRAM_WORDS_PER_GROUP,
-                 cfg.seconds, cfg.tick_s, cfg.verify_every, cfg.log_every);
+    probe_record("dispatch_plan regions=%u groups=%lu words_per_region=%u "
+                 "threads_per_group=%u seconds=%u tick_s=%u verify_every=%u "
+                 "log_every=%u",
+                 regions_obtained, groups,
+                 (unsigned)(regions[usable[0]].bytes / sizeof(uint32_t)),
+                 (unsigned)VRAM_WORDS_PER_GROUP, cfg.seconds, cfg.tick_s,
+                 cfg.verify_every, cfg.log_every);
 
     soak_cfg.seconds = cfg.seconds;
+    soak_cfg.regions = regions_obtained;
     soak_cfg.dispatches = cfg.dispatches;
     soak_cfg.tick_s = cfg.tick_s;
     soak_cfg.verify_every = cfg.verify_every;
+    single_pass_submissions = (uint64_t)(cfg.dispatches != 0 ? cfg.dispatches : 1u) *
+                              (uint64_t)regions_obtained;
     clock_gettime(CLOCK_MONOTONIC, &start_ts);
     run_start_us = (uint64_t)start_ts.tv_sec * 1000000ULL +
                    (uint64_t)start_ts.tv_nsec / 1000ULL;
     vram_soak_init(&soak_state, &soak_cfg, run_start_us);
 
     /* 6. Dispatch until the run ends: submit -> suspend -> bounded fence, then
-     * a full-region CPU verify when due. The suspend point is called
-     * immediately after every accepted submit by gpu_submit_then_suspend;
-     * without it only the first submission executes. The pattern seed rotates
-     * with the dispatch index, and the CPU prefill is rewritten, so a value
-     * left behind by an earlier dispatch cannot satisfy this one. */
+     * a CPU verify of the region just written when one is due. Submissions
+     * rotate through the usable regions, so a round covers every region once.
+     * The suspend point is called immediately after every accepted submit by
+     * gpu_submit_then_suspend; without it only the first submission executes.
+     * The pattern seed rotates with the dispatch index, and the CPU prefill is
+     * rewritten, so a value left behind by an earlier dispatch cannot satisfy
+     * this one. */
     for (;;) {
         const uint64_t dispatch_index = soak_state.dispatches;
+        const unsigned region_index = usable[dispatch_index % regions_obtained];
+        region_slot *slot = &regions[region_index];
         const unsigned d = (unsigned)(dispatch_index + 1u);
         const uint32_t dispatch_seed =
             vram_dispatch_seed(cfg.seed, dispatch_index);
-        uint32_t fence_value = FENCE_MARKER_BASE + d;
+        const uint32_t fence_value = FENCE_MARKER_BASE + d;
         volatile uint32_t *completion =
             (volatile uint32_t *)((unsigned char *)control + MARKER_OFFSET);
         vram_verify_result ver;
@@ -557,10 +627,7 @@ int main(void)
         loop_start_us = (uint64_t)loop_ts.tv_sec * 1000000ULL +
                         (uint64_t)loop_ts.tv_nsec / 1000ULL;
         if (cfg.seconds == 0) {
-            const uint64_t want =
-                cfg.dispatches != 0u ? (uint64_t)cfg.dispatches : 1u;
-
-            predicted_last = dispatch_index + 1u >= want;
+            predicted_last = dispatch_index + 1u >= single_pass_submissions;
         } else {
             predicted_last =
                 dispatch_index != 0u && loop_start_us >= soak_state.deadline_us;
@@ -568,18 +635,21 @@ int main(void)
         log_iteration =
             probe_log_iteration(dispatch_index, cfg.log_every, predicted_last);
 
-        vram_prefill(surface, surface_bytes, dispatch_seed);
+        vram_prefill(slot->base, slot->bytes, dispatch_seed);
+        params->base = (uint64_t)(uintptr_t)slot->base;
         params->seed = dispatch_seed;
+        params->count = (uint32_t)(slot->bytes / sizeof(uint32_t));
         *completion = ~fence_value;
 
         cmd_words = build_commands(cmd, (uintptr_t)((unsigned char *)control +
                                                    CODE_OFFSET),
                                    (uintptr_t)((unsigned char *)control +
                                                PARAM_OFFSET),
-                                   (uintptr_t)completion, groups, fence_value);
+                                   (uintptr_t)completion, slot->groups,
+                                   fence_value);
 
         cache_flush(control, CONTROL_BYTES);
-        cache_flush(surface, surface_bytes);
+        cache_flush(slot->base, slot->bytes);
 
         if (gpu_watchdog_arm_phase(cfg.init_timeout_ms, "submit") != 0) {
             if (!watchdog_logged) {
@@ -600,7 +670,8 @@ int main(void)
         desc.pad[2] = 0;
 
         if (log_iteration) {
-            probe_record("submit dispatch=%u rc=pending", d);
+            probe_record("submit dispatch=%u region=%u rc=pending", d,
+                         region_index);
         }
         rc = gpu_submit_then_suspend(&ep, &desc, &suspend_rc);
         gpu_watchdog_disarm();
@@ -615,7 +686,7 @@ int main(void)
                 timed_out = 1;
             }
         }
-        vram_soak_note_dispatch(&soak_state, surface_bytes);
+        vram_soak_note_dispatch(&soak_state, slot->bytes);
 
         {
             struct timespec now_ts;
@@ -632,43 +703,47 @@ int main(void)
         }
 
         if (verify) {
-            size_t i;
+            size_t b;
 
-            vram_verify_fill(surface, surface_bytes, dispatch_seed, &ver);
+            vram_verify_fill(slot->base, slot->bytes, dispatch_seed, &ver);
             verify_mismatches = ver.mismatches;
+            slot->mismatches += (uint64_t)ver.mismatches;
             total_mismatches += (uint64_t)ver.mismatches;
-            vram_soak_note_verify(&soak_state, surface_bytes,
+            vram_soak_note_verify(&soak_state, slot->bytes,
                                   (uint64_t)ver.mismatches);
 
-            for (i = 0; i < ver.bad_count; i++) {
-                probe_record("bad dispatch=%u offset=0x%lx expected=0x%08x "
-                             "got=0x%08x",
-                             d, (unsigned long)ver.bad[i].offset,
-                             (unsigned)ver.bad[i].expected,
-                             (unsigned)ver.bad[i].got);
+            for (b = 0; b < ver.bad_count; b++) {
+                probe_record("bad dispatch=%u region=%u offset=0x%lx "
+                             "expected=0x%08x got=0x%08x",
+                             d, region_index,
+                             (unsigned long)ver.bad[b].offset,
+                             (unsigned)ver.bad[b].expected,
+                             (unsigned)ver.bad[b].got);
             }
             if (probe_log_histogram(1, verify_mismatches, done)) {
-                for (i = 0; i < VRAM_HISTOGRAM_BUCKETS; i++) {
-                    size_t lo = (size_t)(((uint64_t)surface_bytes * i) /
-                                         VRAM_HISTOGRAM_BUCKETS);
+                for (b = 0; b < VRAM_HISTOGRAM_BUCKETS; b++) {
+                    size_t lo =
+                        (size_t)(((uint64_t)slot->bytes * b) /
+                                 VRAM_HISTOGRAM_BUCKETS);
                     size_t hi =
-                        (size_t)(((uint64_t)surface_bytes * (i + 1u)) /
+                        (size_t)(((uint64_t)slot->bytes * (b + 1u)) /
                                  VRAM_HISTOGRAM_BUCKETS);
 
-                    probe_record("histogram dispatch=%u bucket=%lu "
+                    probe_record("histogram dispatch=%u region=%u bucket=%lu "
                                  "offset=0x%lx-0x%lx count=%lu",
-                                 d, (unsigned long)i, (unsigned long)lo,
-                                 (unsigned long)hi,
-                                 (unsigned long)ver.histogram[i]);
+                                 d, region_index, (unsigned long)b,
+                                 (unsigned long)lo, (unsigned long)hi,
+                                 (unsigned long)ver.histogram[b]);
                 }
             }
         }
 
         if (probe_log_iteration(dispatch_index, cfg.log_every, done)) {
-            probe_record("dispatch=%u groups=%lu size_mib=%lu submit=0x%08x "
-                         "suspend=0x%08x fence_us=%llu verified=%d "
-                         "mismatches=%lu",
-                         d, groups, (unsigned long)used_mib, (unsigned)rc,
+            probe_record("dispatch=%u region=%u groups=%lu size_mib=%lu "
+                         "submit=0x%08x suspend=0x%08x fence_us=%llu "
+                         "verified=%d mismatches=%lu",
+                         d, region_index, slot->groups,
+                         (unsigned long)slot->used_mib, (unsigned)rc,
                          (unsigned)suspend_rc, (unsigned long long)fence_us,
                          verify, (unsigned long)verify_mismatches);
         }
@@ -697,20 +772,45 @@ int main(void)
         }
     }
 
-    probe_record("summary dispatches=%llu completed=%u size_mib=%lu groups=%lu "
-                 "mismatches=%llu submit_errors=%u fence_timeout=%d "
-                 "sampled=1/%u",
-                 (unsigned long long)soak_state.dispatches, completed,
-                 (unsigned long)used_mib, groups,
-                 (unsigned long long)total_mismatches, submit_errors,
-                 timed_out, cfg.log_every);
+    /* Per-region records first (refusals included), then the aggregate with
+     * its coverage. A region that never mapped still names its return code. */
+    for (r = 0; r < cfg.regions; r++) {
+        char line[256];
+        uint64_t obtained = regions[r].base != NULL ? regions[r].used_mib : 0;
+
+        if (vram_format_region(line, sizeof line, r, regions[r].alloc_rc,
+                               regions[r].map_rc, obtained,
+                               regions[r].mismatches) >= 0) {
+            probe_record("%s", line);
+        }
+    }
+    {
+        vram_summary summary;
+        char line[512];
+
+        memset(&summary, 0, sizeof summary);
+        summary.regions_requested = cfg.regions;
+        summary.regions_obtained = regions_obtained;
+        summary.covered_mib = covered_mib;
+        summary.dispatches = soak_state.dispatches;
+        summary.completed = completed;
+        summary.size_mib = cfg.size_mib;
+        summary.groups = groups;
+        summary.mismatches = total_mismatches;
+        summary.submit_errors = submit_errors;
+        summary.fence_timeout = timed_out;
+        summary.log_every = cfg.log_every;
+
+        if (vram_format_summary(line, sizeof line, &summary) >= 0) {
+            probe_record("%s", line);
+        }
+    }
 
     /* Only release the mappings when the GPU is known idle: a fence timeout
      * means a submission may still be in flight (docs/07-agc-spike.md §6). On
      * timeout the process returns and lets the kernel reclaim the regions. */
     if (!timed_out) {
-        (void)sceKernelMunmap(surface, surface_bytes);
-        (void)sceKernelReleaseDirectMemory(surface_offset, surface_bytes);
+        release_regions(regions, cfg.regions);
         (void)sceKernelMunmap(control, CONTROL_BYTES);
         (void)sceKernelReleaseDirectMemory(control_offset, CONTROL_BYTES);
         gpu_teardown_and_clear(agc, driver, cfg.teardown_call);
@@ -733,15 +833,16 @@ int main(void)
                         : 0ul;
         mib_s = vram_soak_throughput_mib_s(&soak_state, now_us);
 
-        probe_record("soak=size_mib=%lu dispatches=%llu bytes=%llu "
+        probe_record("soak=size_mib=%lu regions=%u dispatches=%llu bytes=%llu "
                      "verified_bytes=%llu seconds=%lu throughput_mib_s=%lu "
-                     "mismatches=%llu",
-                     (unsigned long)used_mib,
+                     "mismatches=%llu coverage_mib=%llu",
+                     (unsigned long)cfg.size_mib, regions_obtained,
                      (unsigned long long)soak_state.dispatches,
                      (unsigned long long)soak_state.bytes,
                      (unsigned long long)soak_state.verified_bytes, elapsed_s,
                      mib_s,
-                     (unsigned long long)soak_state.mismatches);
+                     (unsigned long long)soak_state.mismatches,
+                     (unsigned long long)covered_mib);
 
         errors64 = total_mismatches + (uint64_t)submit_errors +
                    (timed_out ? 1u : 0u);

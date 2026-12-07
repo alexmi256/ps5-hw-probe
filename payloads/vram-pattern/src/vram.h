@@ -22,6 +22,9 @@
 /* Buckets for the per-region mismatch histogram. */
 #define VRAM_HISTOGRAM_BUCKETS 16u
 
+/* Maximum separate direct-memory regions in one run (issue #56). */
+#define VRAM_MAX_REGIONS 16u
+
 /* Cap on detail records the payload prints, whatever the real bad count is. */
 #define VRAM_MAX_BAD 8u
 
@@ -81,5 +84,44 @@ void vram_verify_fill(const void *base, size_t bytes, uint32_t seed,
  * this many groups, so the shader's group x ID and count bound agree.
  */
 unsigned long vram_dispatch_groups(size_t bytes);
+
+/*
+ * Payload-visible coverage: `regions_ok` separate allocations of `size_mib`
+ * MiB. A VRAM total is not known to a payload, so this is the numerator only;
+ * the summary records it as `coverage_mib=` with no percentage.
+ */
+uint64_t vram_coverage_mib(size_t regions_ok, size_t size_mib);
+
+/* Aggregate summary for one run (the `summary` record). */
+typedef struct {
+    unsigned regions_requested;
+    unsigned regions_obtained;
+    uint64_t covered_mib;
+    uint64_t dispatches;
+    unsigned completed;
+    size_t size_mib;
+    unsigned long groups;
+    uint64_t mismatches;
+    unsigned submit_errors;
+    int fence_timeout;
+    unsigned log_every;
+} vram_summary;
+
+/*
+ * Format the aggregate summary line body, including `regions=` and
+ * `coverage_mib=` (no percentage: the VRAM total is unknown to a payload).
+ * Returns the length written, or -1 when the buffer is too small.
+ */
+int vram_format_summary(char *buf, size_t cap, const vram_summary *s);
+
+/*
+ * Format one per-region record body. `alloc_rc` and `map_rc` are the syscall
+ * return codes (0 on success), so a refused region names its error instead of
+ * disappearing from the transcript. Returns the length written, or -1 when the
+ * buffer is too small.
+ */
+int vram_format_region(char *buf, size_t cap, unsigned index, unsigned alloc_rc,
+                       unsigned map_rc, uint64_t obtained_mib,
+                       uint64_t mismatches);
 
 #endif /* PS5_PROBE_VRAM_PATTERN_VRAM_H */

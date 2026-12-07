@@ -12,16 +12,33 @@ dispatches a compute shader over the region continuously, rotating the pattern
 seed with the dispatch index, and verifies the whole region every
 `verify_every` dispatches (and always after the last one).
 
-| profile | duration | size | verify_every | tick |
-|---|---|---|---|---|
-| `vram-soak-1h.conf` | 1 hour (3600 s) | 4 MiB | every dispatch | 60 s |
-| `vram-soak-8h.conf` | 8 hours (28800 s) | 4 MiB | every dispatch | 300 s |
+| profile | duration | size | regions | verify_every | tick |
+|---|---|---|---|---|---|
+| `vram-soak-1h.conf` | 1 hour (3600 s) | 4 MiB | 1 | every dispatch | 60 s |
+| `vram-soak-8h.conf` | 8 hours (28800 s) | 4 MiB | 1 | every dispatch | 300 s |
+| `vram-multi-region-10m.conf` | 10 minutes (600 s) | 32 MiB | 8 | every dispatch | 60 s |
 
-A `seconds=0` config is the single-pass mode: it runs `dispatches` submissions
-(default 1) and then stops. `size_mib` is clamped to 1..64. A request above
-32 MiB is allowed for measuring the threshold, but is flagged in the log because
+A `seconds=0` config is the single-pass mode: it runs `dispatches` rounds
+(default 1) and then stops; one round is one submission per obtained region.
+`size_mib` is clamped to 1..64 and `regions` to 1..16. A request above 32 MiB
+is allowed for measuring the threshold, but is flagged in the log because
 castation's `gpu_memory.cpp` found 32 MB timed out on every submission; a
 failure there is expected and is reported as such, not clamped away.
+
+`regions=N` allocates N separate direct-memory regions of `size_mib` each and
+dispatches one at a time, round-robin. Each region is requested at exactly
+`size_mib` (no allocation ladder), so a refusal is visible as that region's
+`alloc=0x...` code instead of being hidden by a silent fallback. The summary
+records `regions=<obtained>/<requested> coverage_mib=<obtained × size_mib>`.
+No `coverage_pct` is printed: a payload does not know the console's VRAM total,
+and inventing a denominator would be the same mistake the coverage work exists
+to avoid.
+
+`vram-multi-region-10m.conf` (8 x 32 MiB) is the #56 experiment. A single
+64 MiB request was refused with `0x80020023`; eight separate 32 MiB requests
+answer whether that limit is per allocation or global. If only the first
+region allocates, the remaining seven still report their error codes and the
+run continues over the region that worked.
 
 The soak profiles set `log_every` so only every Nth dispatch writes its
 per-dispatch records; the final dispatch always does and the summary records
@@ -69,10 +86,34 @@ marker, so the next run refuses until the console is power-cycled.
 
 Uploaded as `/data/ps5-hw-probe/ram-soak.conf`.
 
-| profile | duration | size | mode | tick |
-|---|---|---|---|---|
-| `ram-soak-1h.conf` | 1 hour (3600 s) | 2048 MiB | `all` | 60 s |
-| `ram-soak-8h.conf` | 8 hours (28800 s) | 2048 MiB | `all` | 60 s |
+| profile | duration | size | segments | mode | tick |
+|---|---|---|---|---|---|
+| `ram-soak-1h.conf` | 1 hour (3600 s) | 2048 MiB | 1 | `all` | 60 s |
+| `ram-soak-8h.conf` | 8 hours (28800 s) | 2048 MiB | 1 | `all` | 60 s |
+| `ram-soak-1h-full.conf` | 1 hour (3600 s) | 2048 MiB | 4 | `all` | 60 s |
+
+`segment_mib` is the size of one region (clamped 1..4096) and `segments` is how
+many separate allocations the run attempts (clamped 1..8). The old `size_mib`
+key is still accepted as an alias for `segment_mib`, so a pre-#56 profile keeps
+working. A segment that cannot be allocated does not abort the run: the payload
+keeps the segments that succeeded, records the failed segment's
+`alloc=0x... obtained_mib=0`, and the summary reports the coverage it reached.
+
+`ram-soak-1h-full.conf` is the #56 profile: four 2048 MiB segments, 8192 MiB
+(50.0%) if all four are obtained. The operating system may refuse some of
+them — that is itself the measurement, and the run reports how much it covered
+rather than declaring the memory clean over whatever it managed to get.
+
+### Offset rotation
+
+`offset_step_mib` (0..4096) and `run_index` rotate the start of each segment:
+the payload requests `segment_mib + offset` bytes and verifies the suffix
+beginning at `offset = run_index * offset_step_mib` MiB. Successive runs can
+therefore land on different pages even when the allocator hands out the same
+large block. The prefix is clamped so `segment_mib + offset` never exceeds
+8192 MiB. The header records `offset_used_mib=`; if the rotated request is
+refused the payload retries at offset 0 and records
+`offset=fallback segment=<n> ... reason=alloc-failed`.
 
 A 60-second soak is a smoke test. Memory diagnosis needs hours of repeated
 coverage across the address space, because marginal cells fail intermittently:
@@ -115,13 +156,27 @@ for the full duration.
 
 ## Memory coverage of a 16 GiB console
 
-Both profiles allocate **2048 MiB (2 GiB)**, which is **12.5%** of a 16 GiB
-console (16384 MiB). The payload can only own the memory the operating system
-hands it — it cannot touch the rest — so a single pass never covers all 16 GiB.
-Coverage comes from repetition: the same 2 GiB is rewritten and re-verified for
-the whole run. 2 GiB was chosen to stay clear of the system's own working set
-while still being far larger than a cache line or a few pages, so a single pass
-touches every region of the allocation.
+The payload can only own the memory the operating system hands it — it cannot
+touch the rest — so no run is a whole-memory verdict. Coverage is now printed
+on every run:
+
+- RAM summaries carry `coverage_mib=` and `coverage_pct=` against a 16 GiB
+  (16384 MiB) denominator. The single-segment profiles cover **2048 MiB
+  (12.5%)**; `ram-soak-1h-full.conf` covers **8192 MiB (50.0%)** if all four
+  segments are obtained, and reports the smaller figure it actually reached
+  otherwise.
+- VRAM summaries carry `coverage_mib=` only. A payload does not know the VRAM
+  total, so `coverage_pct` is deliberately omitted rather than guessed. One
+  32 MiB region is 0.2% of a 16 GiB *package* by arithmetic, but the run does not
+  claim that denominator; `vram-multi-region-10m.conf` raises the numerator to
+  256 MiB (eight regions) when the allocator allows it.
+
+Coverage is a window, not a verdict. Repetition deepens the evidence inside the
+window (the same bytes rewritten and re-verified for hours), and the
+multi-segment / multi-region profiles widen it. Neither reaches memory the
+process never owned: firmware and kernel data, the pages holding GPU page
+tables and descriptors, or a title's own allocations. The findings document
+states the coverage next to every result for exactly that reason.
 
 ## Expected number of full passes
 

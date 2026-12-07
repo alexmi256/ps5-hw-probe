@@ -40,7 +40,9 @@ int vram_soak_done(const vram_soak_state *state, const vram_soak_config *cfg,
                    uint64_t now_us)
 {
     if (cfg->seconds == 0) {
-        const uint64_t want = cfg->dispatches != 0 ? cfg->dispatches : 1u;
+        const uint64_t rounds = cfg->dispatches != 0 ? cfg->dispatches : 1u;
+        const uint64_t regions = cfg->regions != 0 ? cfg->regions : 1u;
+        const uint64_t want = rounds * regions;
 
         return state->dispatches >= want;
     }

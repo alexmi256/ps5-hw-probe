@@ -5,7 +5,10 @@
  */
 #include "vram.h"
 
+#include <stdio.h>
 #include <string.h>
+
+#include "../../../common/coverage.h"
 
 uint32_t vram_fill_seed(uint64_t seed)
 {
@@ -97,4 +100,59 @@ unsigned long vram_dispatch_groups(size_t bytes)
 
     return (unsigned long)((words + VRAM_WORDS_PER_GROUP - 1u) /
                            VRAM_WORDS_PER_GROUP);
+}
+
+uint64_t vram_coverage_mib(size_t regions_ok, size_t size_mib)
+{
+    return (uint64_t)regions_ok * (uint64_t)size_mib;
+}
+
+int vram_format_summary(char *buf, size_t cap, const vram_summary *s)
+{
+    char coverage[96];
+    int cov;
+    int n;
+
+    if (buf == NULL || cap == 0 || s == NULL) {
+        return -1;
+    }
+    /* total_mib == 0: a payload does not know the VRAM total, so it records
+     * the numerator and leaves coverage_pct out rather than inventing one. */
+    cov = coverage_format(coverage, sizeof coverage, s->covered_mib, 0);
+    if (cov < 0) {
+        return -1;
+    }
+    n = snprintf(buf, cap,
+                 "summary dispatches=%llu completed=%u size_mib=%lu "
+                 "groups=%lu mismatches=%llu submit_errors=%u "
+                 "fence_timeout=%d sampled=1/%u regions=%u/%u %s",
+                 (unsigned long long)s->dispatches, s->completed,
+                 (unsigned long)s->size_mib, s->groups,
+                 (unsigned long long)s->mismatches, s->submit_errors,
+                 s->fence_timeout, s->log_every, s->regions_obtained,
+                 s->regions_requested, coverage);
+    if (n < 0 || (size_t)n >= cap) {
+        return -1;
+    }
+    return n;
+}
+
+int vram_format_region(char *buf, size_t cap, unsigned index, unsigned alloc_rc,
+                       unsigned map_rc, uint64_t obtained_mib,
+                       uint64_t mismatches)
+{
+    int n;
+
+    if (buf == NULL || cap == 0) {
+        return -1;
+    }
+    n = snprintf(buf, cap,
+                 "region=%u alloc=0x%08x map=0x%08x obtained_mib=%llu "
+                 "mismatches=%llu",
+                 index, alloc_rc, map_rc, (unsigned long long)obtained_mib,
+                 (unsigned long long)mismatches);
+    if (n < 0 || (size_t)n >= cap) {
+        return -1;
+    }
+    return n;
 }
