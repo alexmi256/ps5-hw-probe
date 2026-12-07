@@ -66,6 +66,7 @@ One binary per component, in the order they can actually be built:
 | binary | component | what it proves |
 |---|---|---|
 | `hello` | toolchain | a payload loads, prints, and exits cleanly |
+| `mem-probe` | allocator pools | direct and flexible memory budgets, plus a 256 MiB flexible map/release |
 | `ram-pattern` | GDDR6 via the CPU | every byte written reads back; mismatches reported by address and bit |
 | `ram-soak` | GDDR6 via the CPU | sustained bandwidth + random access for N minutes without a bit flip or hang |
 | `gpu-smoke` | GPU command path | one AGC submission completes and fences correctly |

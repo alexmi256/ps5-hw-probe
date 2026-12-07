@@ -555,6 +555,10 @@ static void test_config_defaults(void)
     CHECK(cfg.requested_size_mib == 1u,
           "default requested_size_mib %llu, want 1",
           (unsigned long long)cfg.requested_size_mib);
+    CHECK(cfg.alloc == VRAM_ALLOC_DIRECT,
+          "default allocator is not direct");
+    CHECK(strcmp(vram_alloc_name(cfg.alloc), "direct") == 0,
+          "direct allocator name got '%s'", vram_alloc_name(cfg.alloc));
     CHECK(cfg.regions == 1u, "default regions %u, want 1", cfg.regions);
     CHECK(cfg.dispatches == 1u, "default dispatches %u, want 1",
           cfg.dispatches);
@@ -581,6 +585,11 @@ static void test_config_parse(void)
     vram_config cfg;
 
     vram_config_init(&cfg);
+    CHECK(vram_config_parse_line(&cfg, "alloc=main", strlen("alloc=main")) == 0,
+          "alloc=main rejected");
+    CHECK(cfg.alloc == VRAM_ALLOC_MAIN, "alloc=main did not apply");
+    CHECK(strcmp(vram_alloc_name(cfg.alloc), "main") == 0,
+          "main allocator name got '%s'", vram_alloc_name(cfg.alloc));
     CHECK(vram_config_parse_line(&cfg, "size_mib=16", strlen("size_mib=16")) ==
               0,
           "size_mib=16 rejected");
@@ -851,6 +860,13 @@ static void test_config_clamp_and_reject(void)
           "garbage log_mode not rejected");
     CHECK(cfg.log_mode == PROBE_LOG_MODE_APPEND,
           "garbage changed log_mode");
+
+    vram_config_init(&cfg);
+    CHECK(vram_config_parse_line(&cfg, "alloc=flexible",
+                                 strlen("alloc=flexible")) == -1,
+          "garbage alloc not rejected");
+    CHECK(cfg.alloc == VRAM_ALLOC_DIRECT,
+          "garbage alloc changed the allocator");
 }
 
 int main(void)

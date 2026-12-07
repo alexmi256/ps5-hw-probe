@@ -166,6 +166,19 @@ static unsigned clamp_log_every(unsigned long long v)
     return (unsigned)v;
 }
 
+static int parse_alloc(const char *s, const char *end, vram_alloc *out)
+{
+    if (key_matches(s, end, "direct")) {
+        *out = VRAM_ALLOC_DIRECT;
+        return 0;
+    }
+    if (key_matches(s, end, "main")) {
+        *out = VRAM_ALLOC_MAIN;
+        return 0;
+    }
+    return -1;
+}
+
 static int parse_log_mode(const char *s, const char *end, probe_log_mode *out)
 {
     if (key_matches(s, end, "append")) {
@@ -179,10 +192,22 @@ static int parse_log_mode(const char *s, const char *end, probe_log_mode *out)
     return -1;
 }
 
+const char *vram_alloc_name(vram_alloc alloc)
+{
+    switch (alloc) {
+    case VRAM_ALLOC_MAIN:
+        return "main";
+    case VRAM_ALLOC_DIRECT:
+    default:
+        return "direct";
+    }
+}
+
 void vram_config_init(vram_config *cfg)
 {
     cfg->requested_size_mib = VRAM_CONFIG_DEFAULT_SIZE_MIB;
     cfg->size_mib = VRAM_CONFIG_DEFAULT_SIZE_MIB;
+    cfg->alloc = VRAM_ALLOC_DIRECT;
     cfg->regions = VRAM_CONFIG_DEFAULT_REGIONS;
     cfg->dispatches = VRAM_CONFIG_DEFAULT_DISPATCHES;
     cfg->seconds = VRAM_CONFIG_DEFAULT_SECONDS;
@@ -205,6 +230,7 @@ int vram_config_parse_line(vram_config *cfg, const char *line, size_t len)
     const char *val;
     const char *val_end;
     unsigned long long v;
+    vram_alloc alloc;
 
     if (p == end || *p == '#' || *p == ';') {
         return 0; /* blank or comment */
@@ -219,6 +245,13 @@ int vram_config_parse_line(vram_config *cfg, const char *line, size_t len)
     val = trim_left(eq + 1, end);
     val_end = trim_right(val, end);
 
+    if (key_matches(p, key_end, "alloc")) {
+        if (parse_alloc(val, val_end, &alloc) != 0) {
+            return -1;
+        }
+        cfg->alloc = alloc;
+        return 0;
+    }
     if (key_matches(p, key_end, "size_mib")) {
         if (parse_unsigned(val, val_end, &v) != 0) {
             return -1;

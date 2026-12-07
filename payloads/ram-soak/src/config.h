@@ -34,10 +34,14 @@
 #define SOAK_CONFIG_SECONDS_MAX 86400u
 #define SOAK_CONFIG_TICK_S_MIN 1u
 #define SOAK_CONFIG_TICK_S_MAX 3600u
+#define SOAK_CONFIG_CHUNK_MIB_MIN 16u
+#define SOAK_CONFIG_CHUNK_MIB_MAX 1024u
 
 /* Defaults, applied when the file is absent or a key is missing. */
 #define SOAK_CONFIG_DEFAULT_SEGMENTS 1u
 #define SOAK_CONFIG_DEFAULT_SEGMENT_MIB 2048u
+#define SOAK_CONFIG_DEFAULT_POOL SOAK_POOL_DIRECT
+#define SOAK_CONFIG_DEFAULT_CHUNK_MIB 256u
 #define SOAK_CONFIG_DEFAULT_OFFSET_STEP_MIB 0u
 #define SOAK_CONFIG_DEFAULT_RUN_INDEX 0u
 #define SOAK_CONFIG_DEFAULT_SECONDS 60u
@@ -55,8 +59,10 @@
 #define SOAK_CONFIG_DEFAULT_LOG_MODE PROBE_LOG_MODE_APPEND
 
 typedef struct {
-    size_t segments;        /* regions to allocate, 1..8 */
-    size_t segment_mib;     /* size of each region, MiB, 1..4096 */
+    soak_pool pool;         /* direct (malloc) or flexible (chunked map) */
+    size_t chunk_mib;       /* flexible chunk size, MiB, 16..1024 */
+    size_t segments;        /* regions/chunks to allocate, 1..8 */
+    size_t segment_mib;     /* size of each direct region, MiB, 1..4096 */
     size_t offset_step_mib; /* per-run offset advance, MiB */
     unsigned run_index;     /* rotation index; offset = index * step */
     unsigned seconds;       /* run duration, s */
@@ -75,11 +81,15 @@ void soak_config_init(soak_config *cfg);
  *   0  the line was applied, or was intentionally ignored (blank, comment,
  *      unknown key, or a line without '=').
  *  -1  a recognised key carried a value that is not valid for it (a
- *      non-integer for segments/segment_mib/offset_step_mib/run_index/
- *      seconds/tick_s/seed, or a mode string that is not one of
+ *      non-integer for segments/segment_mib/chunk_mib/offset_step_mib/
+ *      run_index/seconds/tick_s/seed, a pool string that is not
+ *      direct|flexible, or a mode string that is not one of
  *      sequential|random|mixed|all); the field is left unchanged.
  *
- * segments is clamped to [SOAK_CONFIG_SEGMENTS_MIN, SOAK_CONFIG_SEGMENTS_MAX];
+ * pool selects direct|flexible (default direct). chunk_mib is the flexible
+ * chunk size and is clamped to [SOAK_CONFIG_CHUNK_MIB_MIN,
+ * SOAK_CONFIG_CHUNK_MIB_MAX]. segments is clamped to
+ * [SOAK_CONFIG_SEGMENTS_MIN, SOAK_CONFIG_SEGMENTS_MAX];
  * segment_mib to [SOAK_CONFIG_SEGMENT_MIB_MIN, SOAK_CONFIG_SEGMENT_MIB_MAX];
  * offset_step_mib to [SOAK_CONFIG_OFFSET_STEP_MIB_MIN,
  * SOAK_CONFIG_OFFSET_STEP_MIB_MAX]; run_index to [SOAK_CONFIG_RUN_INDEX_MIN,

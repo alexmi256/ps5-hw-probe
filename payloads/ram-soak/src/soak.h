@@ -55,6 +55,20 @@ typedef enum {
     SOAK_MODE_COUNT
 } soak_mode;
 
+/*
+ * Which allocator owns the tested regions (issue #58). `direct` is the
+ * malloc'd CPU-visible allocation the payload has always used. `flexible`
+ * maps fixed-size chunks with sceKernelMapFlexibleMemory instead, so a run can
+ * test the pool the operating system exposes for a title's flexible-memory
+ * budget. The two pools are never mixed in one run: that is what makes a
+ * result attributable to one allocator.
+ */
+typedef enum {
+    SOAK_POOL_DIRECT = 0,
+    SOAK_POOL_FLEXIBLE,
+    SOAK_POOL_COUNT
+} soak_pool;
+
 typedef struct {
     uint64_t bytes_written;   /* bytes written across the whole run */
     uint64_t bytes_verified;  /* bytes verified across the whole run */
@@ -96,6 +110,73 @@ typedef struct {
 } soak_options;
 
 const char *soak_mode_name(soak_mode mode);
+const char *soak_pool_name(soak_pool pool);
+
+/*
+ * Chunk arithmetic for pool=flexible (issue #58).
+ *
+ * A chunk is one sceKernelMapFlexibleMemory mapping of `chunk_mib`. A run
+ * attempts at most `segments` chunks, stops on the first refused mapping, and
+ * can also stop at an absolute monotonic deadline. The mapping and release
+ * calls are supplied as callbacks, so this module stays free of the console
+ * ABI and the host suite can test refusal and release accounting with fakes.
+ *
+ * `map` returns 0 on success and stores the mapping in *out. `release` returns
+ * 0 on success. `now_us` is optional (NULL means no deadline is enforced).
+ */
+typedef int (*soak_chunk_map_fn)(void *ctx, size_t bytes, void **out);
+typedef int (*soak_chunk_release_fn)(void *ctx, void *addr, size_t bytes);
+typedef uint64_t (*soak_chunk_now_fn)(void *ctx);
+
+typedef struct {
+    void *ctx;
+    soak_chunk_map_fn map;
+    soak_chunk_release_fn release;
+    soak_chunk_now_fn now_us; /* optional; used only with deadline_us */
+    uint64_t deadline_us;     /* absolute monotonic us; 0 = no deadline */
+    size_t segments;          /* maximum chunks to attempt, 1..8 */
+    size_t chunk_mib;         /* size of one mapping, MiB */
+} soak_chunk_ops;
+
+typedef struct {
+    void *addr;        /* NULL when this chunk was refused */
+    size_t mib;        /* requested chunk size */
+    unsigned map_rc;   /* 0 on success, the map failure code otherwise */
+    unsigned release_rc; /* 0 on success, the release code otherwise */
+    int released;      /* release attempted (never retried) */
+} soak_chunk;
+
+typedef struct {
+    size_t attempted;      /* chunks the allocator tried */
+    size_t obtained;       /* chunks that mapped */
+    size_t failed;         /* refused chunks (0 or 1: allocation stops there) */
+    uint64_t obtained_mib; /* sum over the chunks that mapped */
+    size_t released;       /* chunks whose release returned 0 */
+    size_t release_failed; /* chunks whose release returned non-zero */
+    uint64_t released_mib; /* MiB offered to release, success or not */
+} soak_chunk_tally;
+
+void soak_chunk_tally_init(soak_chunk_tally *t);
+
+/*
+ * Attempt up to min(ops->segments, cap) chunks. Stops before a chunk when the
+ * deadline has passed, and after the first mapping refusal. Fills `chunks[0..
+ * tally->attempted)` including the refused attempt. Returns 0 on success
+ * (including a partial/zero result), -1 on an invalid argument.
+ */
+int soak_chunks_alloc(const soak_chunk_ops *ops, soak_chunk *chunks, size_t cap,
+                      soak_chunk_tally *tally);
+
+/*
+ * Release every mapped chunk in chunks[0..count). A chunk is released at most
+ * once; chips already marked released are skipped. Counts successes, failures
+ * and MiB into `tally`.
+ */
+void soak_chunks_release(const soak_chunk_ops *ops, soak_chunk *chunks,
+                         size_t count, soak_chunk_tally *tally);
+
+/* chunks * chunk_mib, as a 64-bit MiB count (no overflow at the clamped max). */
+uint64_t soak_requested_mib(size_t chunks, size_t chunk_mib);
 
 /* Number of whole SOAK_BLOCK_BYTES blocks that fit in `len`. */
 size_t soak_block_count(size_t len);
@@ -173,6 +254,7 @@ size_t soak_offset_used(size_t rotated_mib, int alloc_ok);
 /* Aggregate summary for one run (the `soak=` record). */
 typedef struct {
     soak_mode mode;
+    soak_pool pool;
     uint64_t bytes_written;
     uint64_t bytes_verified;
     uint64_t seconds;
@@ -200,5 +282,14 @@ int soak_format_summary(char *buf, size_t cap, const soak_summary *s);
 int soak_format_segment(char *buf, size_t cap, size_t index, unsigned alloc_rc,
                         uint64_t obtained_mib, uint64_t offset_mib,
                         const soak_result *r);
+
+/*
+ * Format one flexible chunk's result. The allocation itself is recorded as
+ * `chunk=<n> alloc=0x... obtained_mib=...`; this is the post-run line with the
+ * traffic and mismatch counts for the same chunk. Returns the length written,
+ * or -1 when the buffer is too small.
+ */
+int soak_format_chunk(char *buf, size_t cap, size_t index, unsigned alloc_rc,
+                      uint64_t obtained_mib, const soak_result *r);
 
 #endif /* PS5_PROBE_SOAK_H */

@@ -368,6 +368,180 @@ static void test_offset_rotation(void)
           "failed rotation did not fall back to offset 0");
 }
 
+static void test_pool_selection(void)
+{
+    soak_config cfg;
+
+    CHECK(strcmp(soak_pool_name(SOAK_POOL_DIRECT), "direct") == 0,
+          "direct pool name got '%s'", soak_pool_name(SOAK_POOL_DIRECT));
+    CHECK(strcmp(soak_pool_name(SOAK_POOL_FLEXIBLE), "flexible") == 0,
+          "flexible pool name got '%s'", soak_pool_name(SOAK_POOL_FLEXIBLE));
+
+    soak_config_init(&cfg);
+    CHECK(cfg.pool == SOAK_POOL_DIRECT, "default pool is not direct");
+    CHECK(cfg.chunk_mib == 256u, "default chunk_mib %zu, want 256",
+          cfg.chunk_mib);
+    CHECK(soak_config_parse_line(&cfg, "pool=flexible",
+                                 strlen("pool=flexible")) == 0,
+          "pool=flexible rejected");
+    CHECK(cfg.pool == SOAK_POOL_FLEXIBLE, "pool=flexible did not apply");
+    CHECK(soak_config_parse_line(&cfg, "pool=direct",
+                                 strlen("pool=direct")) == 0,
+          "pool=direct rejected");
+    CHECK(cfg.pool == SOAK_POOL_DIRECT, "pool=direct did not apply");
+    CHECK(soak_config_parse_line(&cfg, "pool=pooled",
+                                 strlen("pool=pooled")) == -1,
+          "garbage pool not rejected");
+    CHECK(cfg.pool == SOAK_POOL_DIRECT, "garbage pool changed the selection");
+}
+
+static void test_chunk_clamp_and_arithmetic(void)
+{
+    soak_config cfg;
+
+    soak_config_init(&cfg);
+    CHECK(soak_config_parse_line(&cfg, "chunk_mib=0",
+                                 strlen("chunk_mib=0")) == 0,
+          "chunk_mib=0 rejected");
+    CHECK(cfg.chunk_mib == SOAK_CONFIG_CHUNK_MIB_MIN,
+          "chunk_mib=0 clamped to %zu, want %u", cfg.chunk_mib,
+          SOAK_CONFIG_CHUNK_MIB_MIN);
+    CHECK(soak_config_parse_line(&cfg, "chunk_mib=15",
+                                 strlen("chunk_mib=15")) == 0,
+          "chunk_mib=15 rejected");
+    CHECK(cfg.chunk_mib == SOAK_CONFIG_CHUNK_MIB_MIN,
+          "chunk_mib=15 clamped to %zu, want %u", cfg.chunk_mib,
+          SOAK_CONFIG_CHUNK_MIB_MIN);
+    CHECK(soak_config_parse_line(&cfg, "chunk_mib=99999",
+                                 strlen("chunk_mib=99999")) == 0,
+          "chunk_mib huge rejected");
+    CHECK(cfg.chunk_mib == SOAK_CONFIG_CHUNK_MIB_MAX,
+          "chunk_mib huge clamped to %zu, want %u", cfg.chunk_mib,
+          SOAK_CONFIG_CHUNK_MIB_MAX);
+    CHECK(soak_config_parse_line(&cfg, "chunk_mib=-1",
+                                 strlen("chunk_mib=-1")) == -1,
+          "chunk_mib=-1 not rejected");
+
+    CHECK(soak_requested_mib(0, 256) == 0, "zero chunks requested memory");
+    CHECK(soak_requested_mib(1, 256) == 256, "one 256 MiB chunk not 256");
+    CHECK(soak_requested_mib(8, 1024) == 8192,
+          "8 x 1024 MiB chunks not 8192");
+}
+
+typedef struct {
+    int map_calls;
+    int fail_at;      /* 1-based mapping call that is refused, 0 = none */
+    int release_calls;
+    int release_fail_at;
+    size_t last_bytes;
+} chunk_fake;
+
+static int fake_map(void *ctx, size_t bytes, void **out)
+{
+    chunk_fake *f = ctx;
+
+    f->map_calls++;
+    f->last_bytes = bytes;
+    if (f->map_calls == f->fail_at) {
+        *out = NULL;
+        return (int)0x8002000cu;
+    }
+    *out = (void *)(uintptr_t)(0x1000u * (unsigned)f->map_calls);
+    return 0;
+}
+
+static int fake_release(void *ctx, void *addr, size_t bytes)
+{
+    chunk_fake *f = ctx;
+
+    (void)addr;
+    (void)bytes;
+    f->release_calls++;
+    return f->release_calls == f->release_fail_at ? -1 : 0;
+}
+
+static uint64_t fake_now(void *ctx)
+{
+    return *(const uint64_t *)ctx;
+}
+
+static void test_flexible_partial_failure_and_release(void)
+{
+    soak_chunk chunks[SOAK_MAX_SEGMENTS];
+    soak_chunk_tally tally;
+    soak_chunk_ops ops;
+    chunk_fake fake;
+    size_t i;
+
+    memset(&fake, 0, sizeof fake);
+    fake.fail_at = 3;
+    fake.release_fail_at = 2;
+    memset(&ops, 0, sizeof ops);
+    ops.ctx = &fake;
+    ops.map = fake_map;
+    ops.release = fake_release;
+    ops.segments = 4;
+    ops.chunk_mib = 256;
+
+    soak_chunk_tally_init(&tally);
+    CHECK(soak_chunks_alloc(&ops, chunks, SOAK_MAX_SEGMENTS, &tally) == 0,
+          "flexible allocation failed");
+    CHECK(fake.map_calls == 3, "mapping attempted %d times, want 3",
+          fake.map_calls);
+    CHECK(fake.last_bytes == (size_t)256u * 1024u * 1024u,
+          "mapping requested %zu bytes, want 256 MiB", fake.last_bytes);
+    CHECK(tally.attempted == 3, "attempted %zu, want 3", tally.attempted);
+    CHECK(tally.obtained == 2, "obtained %zu, want 2", tally.obtained);
+    CHECK(tally.failed == 1, "failed %zu, want 1", tally.failed);
+    CHECK(tally.obtained_mib == 512, "obtained_mib %llu, want 512",
+          (unsigned long long)tally.obtained_mib);
+    CHECK(chunks[2].addr == NULL && chunks[2].map_rc == 0x8002000cu,
+          "refused chunk did not keep its code");
+    CHECK(chunks[3].addr == NULL && chunks[3].map_rc == 0xffffffffu,
+          "untried chunk was not left empty");
+
+    soak_chunks_release(&ops, chunks, tally.attempted, &tally);
+    CHECK(fake.release_calls == 2, "release called %d times, want 2",
+          fake.release_calls);
+    CHECK(tally.released == 1, "released %zu, want 1", tally.released);
+    CHECK(tally.release_failed == 1, "release_failed %zu, want 1",
+          tally.release_failed);
+    CHECK(tally.released_mib == 512, "released_mib %llu, want 512",
+          (unsigned long long)tally.released_mib);
+    for (i = 0; i < 2; i++) {
+        CHECK(chunks[i].released, "chunk %zu was not marked released", i);
+    }
+
+    /* A second call must not release anything twice. */
+    soak_chunks_release(&ops, chunks, tally.attempted, &tally);
+    CHECK(fake.release_calls == 2, "second release called the mapper again");
+}
+
+static void test_flexible_deadline(void)
+{
+    soak_chunk chunks[SOAK_MAX_SEGMENTS];
+    soak_chunk_tally tally;
+    soak_chunk_ops ops;
+    chunk_fake fake;
+    uint64_t now = 100;
+
+    memset(&fake, 0, sizeof fake);
+    memset(&ops, 0, sizeof ops);
+    ops.ctx = &now; /* fake_now reads a uint64_t; map is never reached */
+    ops.map = fake_map;
+    ops.release = fake_release;
+    ops.deadline_us = 50;
+    ops.now_us = fake_now;
+    ops.segments = 4;
+    ops.chunk_mib = 256;
+
+    soak_chunk_tally_init(&tally);
+    CHECK(soak_chunks_alloc(&ops, chunks, SOAK_MAX_SEGMENTS, &tally) == 0,
+          "deadline allocation failed");
+    CHECK(tally.attempted == 0,
+          "deadline passed but %zu chunks were attempted", tally.attempted);
+}
+
 static void test_summary_carries_coverage(void)
 {
     soak_summary s;
@@ -376,6 +550,7 @@ static void test_summary_carries_coverage(void)
 
     memset(&s, 0, sizeof s);
     s.mode = SOAK_MODE_ALL;
+    s.pool = SOAK_POOL_FLEXIBLE;
     s.segments_requested = 4;
     s.segments_obtained = 2;
     s.requested_mib = 8192;
@@ -386,6 +561,8 @@ static void test_summary_carries_coverage(void)
 
     CHECK(soak_format_summary(line, sizeof line, &s) > 0,
           "summary formatting failed");
+    CHECK(strstr(line, "pool=flexible") != NULL,
+          "summary lost the flexible pool name: %s", line);
     CHECK(strstr(line, "coverage_mib=4096") != NULL,
           "summary lost coverage_mib: %s", line);
     CHECK(strstr(line, "coverage_pct=25.0") != NULL,
@@ -414,6 +591,22 @@ static void test_summary_carries_coverage(void)
               strstr(line, "alloc=0xffffffff") != NULL &&
               strstr(line, "obtained_mib=0") != NULL,
           "failed-segment record omitted its refusal: %s", line);
+
+    CHECK(soak_format_chunk(line, sizeof line, 2, 0x8002000cu, 0, &r) > 0,
+          "failed-chunk formatting failed");
+    CHECK(strstr(line, "chunk=2") != NULL &&
+              strstr(line, "alloc=0x8002000c") != NULL &&
+              strstr(line, "obtained_mib=0") != NULL,
+          "failed-chunk record omitted its refusal: %s", line);
+    r.bytes_written = 256ull * 1024ull * 1024ull;
+    r.bytes_verified = r.bytes_written;
+    r.passes = 3;
+    CHECK(soak_format_chunk(line, sizeof line, 0, 0, 256, &r) > 0,
+          "clean-chunk formatting failed");
+    CHECK(strstr(line, "chunk=0") != NULL &&
+              strstr(line, "obtained_mib=256") != NULL &&
+              strstr(line, "pass=3") != NULL,
+          "clean-chunk record lost its values: %s", line);
 }
 
 static void test_partial_allocation_tally(void)
@@ -756,6 +949,10 @@ int main(void)
     test_multi_segment_clean();
     test_multi_segment_corruption();
     test_offset_rotation();
+    test_pool_selection();
+    test_chunk_clamp_and_arithmetic();
+    test_flexible_partial_failure_and_release();
+    test_flexible_deadline();
     test_summary_carries_coverage();
     test_partial_allocation_tally();
     test_shuffle_permutation();

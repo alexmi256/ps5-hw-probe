@@ -61,6 +61,122 @@ const char *soak_mode_name(soak_mode mode)
     }
 }
 
+const char *soak_pool_name(soak_pool pool)
+{
+    switch (pool) {
+    case SOAK_POOL_DIRECT:
+        return "direct";
+    case SOAK_POOL_FLEXIBLE:
+        return "flexible";
+    default:
+        return "unknown";
+    }
+}
+
+void soak_chunk_tally_init(soak_chunk_tally *t)
+{
+    if (t == NULL) {
+        return;
+    }
+    t->attempted = 0;
+    t->obtained = 0;
+    t->failed = 0;
+    t->obtained_mib = 0;
+    t->released = 0;
+    t->release_failed = 0;
+    t->released_mib = 0;
+}
+
+uint64_t soak_requested_mib(size_t chunks, size_t chunk_mib)
+{
+    return (uint64_t)chunks * (uint64_t)chunk_mib;
+}
+
+static size_t chunk_bytes(size_t chunk_mib)
+{
+    return (size_t)((uint64_t)chunk_mib * 1024ull * 1024ull);
+}
+
+int soak_chunks_alloc(const soak_chunk_ops *ops, soak_chunk *chunks, size_t cap,
+                      soak_chunk_tally *tally)
+{
+    size_t limit;
+    size_t i;
+
+    if (ops == NULL || chunks == NULL || tally == NULL || ops->map == NULL) {
+        return -1;
+    }
+
+    limit = ops->segments < cap ? ops->segments : cap;
+
+    /* Clear every slot the plan could reach, so a chunk that was never tried
+     * is distinguishable from one that was refused (map_rc stays the sentinel,
+     * addr stays NULL). */
+    for (i = 0; i < limit; i++) {
+        chunks[i].addr = NULL;
+        chunks[i].mib = ops->chunk_mib;
+        chunks[i].map_rc = 0xffffffffu;
+        chunks[i].release_rc = 0xffffffffu;
+        chunks[i].released = 0;
+    }
+
+    for (i = 0; i < limit; i++) {
+        soak_chunk *chunk = &chunks[i];
+        void *addr = NULL;
+        int rc;
+
+        if (ops->deadline_us != 0 && ops->now_us != NULL &&
+            ops->now_us(ops->ctx) >= ops->deadline_us) {
+            break;
+        }
+
+        rc = ops->map(ops->ctx, chunk_bytes(ops->chunk_mib), &addr);
+        tally->attempted++;
+        if (rc != 0 || addr == NULL) {
+            chunk->map_rc = rc != 0 ? (unsigned)rc : 0xffffffffu;
+            tally->failed++;
+            break; /* keep the chunks that did map */
+        }
+
+        chunk->addr = addr;
+        chunk->map_rc = 0;
+        tally->obtained++;
+        tally->obtained_mib += (uint64_t)ops->chunk_mib;
+    }
+    return 0;
+}
+
+void soak_chunks_release(const soak_chunk_ops *ops, soak_chunk *chunks,
+                         size_t count, soak_chunk_tally *tally)
+{
+    size_t i;
+
+    if (ops == NULL || chunks == NULL || tally == NULL) {
+        return;
+    }
+
+    for (i = 0; i < count; i++) {
+        soak_chunk *chunk = &chunks[i];
+        unsigned rc;
+
+        if (chunk->addr == NULL || chunk->released) {
+            continue;
+        }
+        rc = ops->release != NULL
+                 ? (unsigned)ops->release(ops->ctx, chunk->addr,
+                                          chunk_bytes(chunk->mib))
+                 : 0xffffffffu;
+        chunk->release_rc = rc;
+        chunk->released = 1;
+        tally->released_mib += (uint64_t)chunk->mib;
+        if (rc == 0) {
+            tally->released++;
+        } else {
+            tally->release_failed++;
+        }
+    }
+}
+
 size_t soak_block_count(size_t len)
 {
     return len / SOAK_BLOCK_BYTES;
@@ -484,10 +600,11 @@ int soak_format_summary(char *buf, size_t cap, const soak_summary *s)
         return -1;
     }
     n = snprintf(buf, cap,
-                 "soak=mode=%s bytes=%llu verified=%llu seconds=%llu "
+                 "soak=pool=%s mode=%s bytes=%llu verified=%llu seconds=%llu "
                  "throughput_mib_s=%llu pass=%llu segments=%lu/%lu "
                  "requested_mib=%llu obtained_mib=%llu %s",
-                 soak_mode_name(s->mode), (unsigned long long)s->bytes_written,
+                 soak_pool_name(s->pool), soak_mode_name(s->mode),
+                 (unsigned long long)s->bytes_written,
                  (unsigned long long)s->bytes_verified,
                  (unsigned long long)s->seconds,
                  (unsigned long long)s->throughput_mib_s,
@@ -518,6 +635,29 @@ int soak_format_segment(char *buf, size_t cap, size_t index, unsigned alloc_rc,
                  (unsigned long)index, alloc_rc,
                  (unsigned long long)obtained_mib,
                  (unsigned long long)offset_mib,
+                 (unsigned long long)r->bytes_written,
+                 (unsigned long long)r->bytes_verified,
+                 (unsigned long long)r->mismatches,
+                 (unsigned long long)r->passes);
+    if (n < 0 || (size_t)n >= cap) {
+        return -1;
+    }
+    return n;
+}
+
+int soak_format_chunk(char *buf, size_t cap, size_t index, unsigned alloc_rc,
+                      uint64_t obtained_mib, const soak_result *r)
+{
+    int n;
+
+    if (buf == NULL || cap == 0 || r == NULL) {
+        return -1;
+    }
+    n = snprintf(buf, cap,
+                 "chunk=%lu alloc=0x%08x obtained_mib=%llu bytes=%llu "
+                 "verified=%llu mismatches=%llu pass=%llu",
+                 (unsigned long)index, alloc_rc,
+                 (unsigned long long)obtained_mib,
                  (unsigned long long)r->bytes_written,
                  (unsigned long long)r->bytes_verified,
                  (unsigned long long)r->mismatches,

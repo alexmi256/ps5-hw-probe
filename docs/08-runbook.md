@@ -174,7 +174,7 @@ Build inside the container. The image is the reference environment
 make docker-build
 make docker-shell
 # now inside the container:
-for p in hello-log ram-pattern ram-soak gpu-smoke gpu-soak vram-pattern vram-frame-soak; do
+for p in hello-log mem-probe ram-pattern ram-soak gpu-smoke gpu-soak vram-pattern vram-frame-soak; do
     make -C "payloads/$p"
 done
 ```
@@ -445,6 +445,66 @@ If a request for 4096 MiB appears as 2048 in the log, that is the documented
 clamp, not corruption (`01-evidence.md:147-149`;
 `payloads/ram-pattern/src/config.h:21-24`).
 
+### 2.2a `mem-probe` — run this first (issue #58)
+
+**Exercises.** No pattern and no persistent allocation. It reads the direct and
+flexible memory budgets, tries one 256 MiB `sceKernelMapFlexibleMemory`,
+releases it immediately, and records every return code. Run it on the boot
+where a flexible soak will follow: the available figure is the budget that soak
+can actually use.
+
+**Build.**
+
+```bash
+make docker-build
+make docker-shell
+make -C payloads/mem-probe
+```
+
+**Run and fetch.**
+
+```bash
+truncate_log /data/probe-mem-probe.log
+tools/run.sh payloads/mem-probe/mem-probe.elf --host "$HOST" --out transcripts || true
+wait_log /data/probe-mem-probe.log /tmp/mem-probe.log 30
+cat /tmp/mem-probe.log
+```
+
+**Expected duration.** Seconds; there is no timed loop.
+
+**Verdicts for this test.**
+
+| verdict | meaning here |
+|---|---|
+| `RESULT: PASS` | the queries worked and the 256 MiB map/release was recorded. A refused map is still a PASS; its `rc=` is the measurement |
+| `RESULT: FAIL n errors` | a size query failed, a mapping reported success without an address, or the release failed (the budget was not returned) |
+
+**What a PASS does not prove.** It does not test memory contents and does not
+prove the whole flexible budget is usable for a long soak. It reports one
+256 MiB map; choose `chunk_mib` from `available_flexible_memory mib=` and let
+the soak report partial allocation if the allocator stops earlier.
+
+**Lines that matter.**
+
+| line | why |
+|---|---|
+| `direct_memory_size bytes=... mib=...` | the direct-memory pool size |
+| `configured_flexible_memory rc=... mib=...` | what the kernel configured |
+| `available_flexible_memory rc=... mib=...` | what is actually available now |
+| `map_flexible_256mib rc=... obtained_mib=...` | whether one default chunk maps; a non-zero `rc` is data |
+| `release_flexible_256mib rc=...` / `...=skipped` | the mapping was returned, or was never made |
+| `available_flexible_after rc=... mib=...` | confirms the release was visible to the budget |
+
+Then run the big flexible soak on the same boot:
+
+```bash
+tools/burn-in.sh configs/ram-soak-1h-flexible.conf --host "$HOST"
+```
+
+If `available_flexible_memory mib=` is below 256, lower `chunk_mib` in the
+profile (clamp 16..1024) before starting; otherwise the first chunk is refused
+and the run correctly reports `RESULT: SKIP short allocation`.
+
 ### 2.3 `ram-soak`
 
 **Exercises.** Sustained CPU-side GDDR6 traffic for a bounded wall-clock time in
@@ -481,6 +541,20 @@ tools/burn-in.sh /tmp/ram-soak-60s.conf --host "$HOST"
 tools/burn-in.sh configs/ram-soak-1h.conf --host "$HOST"
 ```
 
+**Run the flexible-memory profile** (after `mem-probe` on the same boot):
+
+```bash
+tools/burn-in.sh configs/ram-soak-1h-flexible.conf --host "$HOST"
+```
+
+`pool=flexible` maps `chunk_mib` (default 256, clamp 16..1024) chunks with
+`sceKernelMapFlexibleMemory`, up to `segments` (1..8), stopping at the first
+refusal or after `seconds`. Every mapped chunk is released with
+`sceKernelReleaseFlexibleMemory` on every exit path; the log carries
+`chunk=<n> alloc=0x... obtained_mib=...`, the per-chunk test result, and
+`release=pool=flexible mapped=... released=...`. The direct profile is
+unchanged and remains the default.
+
 `tools/burn-in.sh` uploads the profile to `/data/ps5-hw-probe/ram-soak.conf`,
 appends its `run=` marker to `/data/probe-ram-soak.log`, sends the ELF, polls
 the log, and captures the verdict and log path (`tools/burn-in.sh`). The profile
@@ -504,20 +578,24 @@ The first poll interval is 60 s by default (`tools/burn-in.sh:32`).
 
 **What a PASS does not prove.** The same boundary as `ram-pattern`: CPU side
 only, one allocation (the recorded runs use 2 GiB, 12.5% of 16 GiB), and a
-bounded duration (`configs/README.md:38-46`). The config permits up to 8192 MiB
-(`payloads/ram-soak/src/config.h:24-25`), but the console may refuse an
-allocation that large; the log's `alloc=` line is the authority. "Clean for 60 s
-but the app still crashes" is exactly the matrix row that points at the GPU
-path, not at a pass (`04-delivery-plan.md:68`).
+bounded duration (`configs/README.md:38-46`). The direct config permits up to
+four 2048 MiB segments in the 1-hour profile, but the measured allocator ceiling
+is three (6144 MiB, 37.5 %); the log's `alloc=` line is the authority. A
+flexible run covers only the `chunk_mib` chunks that mapped, never the whole
+flexible pool. "Clean for 60 s but the app still crashes" is exactly the matrix
+row that points at the GPU path, not at a pass (`04-delivery-plan.md:68`).
 
 **Lines that matter.**
 
 | line | why |
 |---|---|
-| `config=size_mib=... seconds=... mode=... tick_s=... seed=...` | what ran (`payloads/ram-soak/src/main.c:74-78`) |
+| `config=pool=... chunk_mib=... segments=... seconds=... mode=... tick_s=... seed=...` | what ran, including which allocator (`payloads/ram-soak/src/main.c`) |
+| `flexible=requested_chunks=... chunk_mib=... requested_mib=...` | the flexible allocation plan (absent on a direct run) |
+| `chunk=<n> alloc=0x... obtained_mib=...` | one flexible mapping; a refusal stops further allocation |
+| `chunk=<n> release=0x...` / `release=pool=flexible mapped=... released=...` | every mapping was returned; a non-zero code is a release failure |
 | `tick elapsed_s=... bytes=... errors=...` | progress; the last tick before a hang is the useful one |
 | `pass=<n> pattern=<name>` | a completed full pass in `mode=all` (`payloads/ram-soak/src/main.c:45-50`) |
-| `soak=mode=... bytes=... verified=... seconds=... throughput_mib_s=... pass=...` | totals; `verified=` is the number to quote (`payloads/ram-soak/src/main.c:115-121`) |
+| `soak=pool=... mode=... bytes=... verified=... seconds=... throughput_mib_s=... pass=... coverage_mib=... coverage_pct=...` | totals; `verified=` and the coverage fields are the numbers to quote (`payloads/ram-soak/src/soak.c`) |
 | `errors=0` or `errors=... first_error_us=...` | the mismatch summary (`payloads/ram-soak/src/main.c:123-135`) |
 | `RESULT: ...` | the verdict |
 
@@ -754,6 +832,9 @@ teardown calls and `log_every=1` (`payloads/vram-pattern/src/config.h`).
 1..64; a request above 32 MiB is allowed for measuring the threshold but writes
 a warning record, because castation's `gpu_memory.cpp` saw 1 MiB work while
 32 MiB made every submission time out with the dispatch held identical.
+`alloc=direct|main` (default `direct`) selects the direct-memory entry point;
+`main` uses `sceKernelAllocateMainDirectMemory` and records
+`wall_mib=32-64 result=beaten|refused` above 32 MiB.
 
 ```bash
 cat > /tmp/vram-pattern.conf <<'EOF'

@@ -24,6 +24,7 @@ payloads and are not dated in the source.
 | area | strongest result | coverage | grade |
 |---|---|---|---|
 | System RAM (CPU side) | 2 GiB rewritten and verified for one hour: 304,942,678,016 bytes, `pass=141`, `errors=0` | 2048 MiB, 12.5 % of 16 GiB | **established** for the allocation tested |
+| System RAM allocator ceiling | one direct allocation tops out at 4 GiB (8 GiB gives `obtained_mib=0`); four 2 GiB requests yield three | 6144 MiB, 37.5 % of 16 GiB | **established** as an allocator ceiling, not a memory result |
 | VRAM (GPU side) | 32 MiB verified clean for 10 minutes: 14,419 dispatches, 483,821,355,008 bytes, `mismatches=0` | 32 MiB, 0.2 % of a 16 GiB package | **established** for payload-sized allocations |
 | AGC packet path | one submission with hundreds of `WRITE_DATA` packets stalled inside `sceAgcDriverSubmitDcb`; a second small packet submission returned 0 and never executed | n/a (command path) | **established** as a failure of the packet design, not a hardware verdict |
 | AGC compute path | 4/4, 8/8 and 14,419/14,419 compute dispatches completed; castation's texture triangle verified 65,536/65,536 pixels | 32 MiB surface at most (0.2 %) | **established** |
@@ -32,9 +33,11 @@ payloads and are not dated in the source.
 | 64 MiB VRAM allocation | `0x80020023`; the ladder fell back to 32 MiB | 32 MiB, 0.2 % | **unreachable by this method** beyond 32 MiB |
 
 Coverage is the window a result actually tested, not a verdict on the package.
-The multi-segment and multi-region payloads added in #56 widen that window but
-have not yet been run on the console; their figures below are the coverage they
-would report, not new hardware results.
+The multi-segment and multi-region payloads added in #56, and the flexible-memory
+probe/soak added in #58, widen that window but have not yet been run on the
+console; their figures below are the coverage they would report, not new
+hardware results. The 4 GiB/6 GiB direct-memory ceiling is a measured allocator
+limit, not a clean-run coverage row.
 
 ---
 
@@ -63,10 +66,40 @@ to be exact multiples of each other. No recorded console run has reported a
 single mismatched word on the CPU side.
 
 Every row above is a **12.5 %-or-less window**, and all of them sit at the start
-of the allocator's address space. `ram-soak` now accepts `segments` (1..8) and
+of the allocator's address space. `ram-soak` accepts `segments` (1..8) and
 `segment_mib` (1..4096) and reports `coverage_mib=` / `coverage_pct=`; the
-`ram-soak-1h-full.conf` profile would cover 8192 MiB (50.0 %) if all four
-segments are obtained. Those multi-segment runs are not yet in this table.
+`ram-soak-1h-full.conf` profile asks for four 2048 MiB segments.
+
+The direct-memory ceiling was measured on hardware on 2026-12-07, before the
+flexible-memory work: a single `sceKernelAllocateDirectMemory` allocation tops
+out at **4 GiB** (an 8 GiB request returns `obtained_mib=0`), and four 2 GiB
+segments yield only three (`segment=3 alloc=0xffffffff obtained_mib=0`). That
+is **6 GiB, 37.5 % of 16 GiB** — the largest direct window measured, not a
+clean result over 6 GiB. The previous plan's 8192 MiB (50.0 %) figure assumed
+all four 2 GiB segments would allocate; the fourth is refused.
+
+### Flexible-memory pool (issue #58)
+
+`mem-probe` reports `sceKernelGetDirectMemorySize`,
+`sceKernelConfiguredFlexibleMemorySize`, `sceKernelAvailableFlexibleMemorySize`
+and the result of one 256 MiB `sceKernelMapFlexibleMemory` map/release, one
+value per line and then `RESULT:`. It allocates nothing permanent. Run it
+first: it is the measurement that says whether a following flexible soak has a
+budget at all.
+
+`ram-soak` now accepts `pool=direct|flexible` (default `direct`) and
+`chunk_mib` (default 256, clamp 16..1024). With `pool=flexible` it maps at most
+`segments` chunks, each `chunk_mib`, stopping at the first refusal or after
+`seconds`; the mapped chunks are tested with the same pattern modes and released
+with `sceKernelReleaseFlexibleMemory` on every exit path. `configs/ram-soak-1h-flexible.conf`
+is 8 x 256 MiB, so its ceiling is **2048 MiB (12.5 %)** if all eight chunks map,
+and the summary prints the smaller figure it actually reached.
+
+**No console transcript exists for the probe or the flexible soak yet.** The
+rows above that cite 4 GiB/6 GiB are allocator ceilings measured before this
+code; they are not a flexible-memory result. The flexible profile's coverage
+figure is therefore a plan, not a measurement, until `mem-probe` and the 1-hour
+run are recorded.
 
 ### Indicated
 
@@ -82,14 +115,19 @@ segments are obtained. Those multi-segment runs are not yet in this table.
 
 - Only memory the payload can allocate is tested. The recorded 2 GiB is 12.5 %
   of a 16 GiB console (`configs/README.md`, "Memory coverage").
-- The new multi-segment path raises the ceiling only to what the operating
-  system will hand out: four 2048 MiB segments (8192 MiB, 50.0 %) at most from
-  `ram-soak-1h-full.conf`, and only if all four allocations succeed. A segment
-  the OS refuses is recorded and the run covers less; it is never a 100 %
-  result.
+- The multi-segment path raises the ceiling only to what the operating system
+  will hand out: measured, three of four 2048 MiB direct segments (6144 MiB,
+  37.5 %). `ram-soak-1h-full.conf` still asks for four and reports the segment
+  the OS refuses; it never turns a partial run into a 50 % result.
 - `ram-pattern` clamps `size_mib` to 2048 (`payloads/ram-pattern/src/config.h`).
-  `ram-soak` now clamps `segment_mib` to 4096 and `segments` to 8, but the
-  recorded runs above all used a single 2048 MiB region.
+  `ram-soak` clamps `segment_mib` to 4096 and `segments` to 8, but the recorded
+  runs above all used a single 2048 MiB region. The 4 GiB single-allocation
+  ceiling and the 6 GiB three-segment figure have no stored transcript in this
+  document yet; they are the measured context for #58, not a clean-run row.
+- The flexible pool is bounded by the configured `segments` and `chunk_mib`,
+  not by "all remaining memory". A clean flexible run says something about the
+  chunks the kernel actually mapped, and the log's `chunk=` / `release=` records
+  are the authority for how much that was.
 - Offset rotation (`offset_step_mib`, `run_index`) moves the start of each
   allocation between runs, so successive clean runs need not land on the same
   pages. It does not give the payload a physical address or reach memory the OS
@@ -131,6 +169,13 @@ GPU-side memory result in the repository — inside a 32 MiB window, which is
 16 GiB by arithmetic) is the run that would answer whether the 32–64 MiB wall
 is per allocation or global. That console run is **not yet recorded**; the
 figures in this table remain single-region results.
+
+Issue #58 adds `alloc=direct|main` (default `direct`). `main` calls
+`sceKernelAllocateMainDirectMemory`; a `size_mib` above 32 also writes
+`wall_mib=32-64 result=beaten|refused` with the allocation code. A 48 or 64 MiB
+GPU-visible region that maps and verifies would move the recorded VRAM ceiling
+above 32 MiB; a refusal is recorded as a refusal, not clamped away. No run with
+`alloc=main` is recorded yet.
 
 ### Indicated
 
@@ -387,6 +432,14 @@ a **title-like submission sequence** points at the driver/ring.
   multi-region VRAM (`vram-multi-region-10m.conf`, 8 × 32 MiB) profiles are
   implemented and host-tested but have **no console transcript**. They need a
   run before their coverage figures can move out of this section.
+- The flexible-memory path (`payloads/mem-probe`, `ram-soak` with
+  `pool=flexible`, `ram-soak-1h-flexible.conf`) is implemented and host-tested
+  but has **no console transcript**. Run the probe first and use its
+  `available_flexible_memory mib=` line to choose `chunk_mib`; do not assume the
+  profile's 2048 MiB ceiling was reached.
+- The `vram-pattern` `alloc=main` wall run (`size_mib=48` or `64`, one region)
+  has no transcript. The existing 32 MiB clean soak remains the ceiling until
+  a larger region both allocates and verifies.
 
 ---
 

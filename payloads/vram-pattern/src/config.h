@@ -53,6 +53,18 @@
 #define VRAM_CONFIG_LOG_EVERY_MIN 1u
 #define VRAM_CONFIG_LOG_EVERY_MAX 1000000u
 
+/*
+ * Which direct-memory entry point owns the pattern regions (issue #58).
+ * `direct` calls sceKernelAllocateDirectMemory over the whole direct-memory
+ * range; `main` calls sceKernelAllocateMainDirectMemory, the convenience form
+ * that makes the same request. Keeping both explicit lets a run say which
+ * symbol was used when it probes the 32-64 MiB GPU-visible wall.
+ */
+typedef enum {
+    VRAM_ALLOC_DIRECT = 0,
+    VRAM_ALLOC_MAIN
+} vram_alloc;
+
 /* castation's gpu_memory.cpp found 32 MiB time out on every submission with
  * the dispatch held identical to a working 1 MiB run. A larger request is
  * allowed for measurement, but it is not a safe default and the payload says
@@ -83,6 +95,7 @@
 typedef struct {
     uint64_t requested_size_mib; /* size_mib as written, before clamping */
     size_t size_mib;         /* effective allocation request, MiB */
+    vram_alloc alloc;        /* direct or main direct-memory entry point */
     unsigned regions;        /* separate allocations per round, 1..16 */
     unsigned dispatches;     /* submissions in a single pass (seconds == 0) */
     unsigned seconds;        /* soak duration, s; 0 = single pass */
@@ -99,6 +112,9 @@ typedef struct {
 /* Reset `cfg` to the defaults. */
 void vram_config_init(vram_config *cfg);
 
+/* "direct" or "main"; used in every record that names the allocator. */
+const char *vram_alloc_name(vram_alloc alloc);
+
 /*
  * Parse one line (without any trailing newline). Returns:
  *
@@ -107,7 +123,8 @@ void vram_config_init(vram_config *cfg);
  *  -1  a recognised key carried a value that is not an unsigned integer; the
  *      field is left unchanged.
  *
- * size_mib is kept as requested_size_mib and clamped to
+ * alloc accepts direct|main (default direct); size_mib is kept as
+ * requested_size_mib and clamped to
  * [VRAM_CONFIG_SIZE_MIB_MIN, VRAM_CONFIG_SIZE_MIB_MAX]; regions to
  * [VRAM_CONFIG_REGIONS_MIN, VRAM_CONFIG_REGIONS_MAX]; dispatches to
  * [VRAM_CONFIG_DISPATCHES_MIN, VRAM_CONFIG_DISPATCHES_MAX]; seconds to
