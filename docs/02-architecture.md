@@ -217,12 +217,16 @@ reproduce a game's allocations, but it separates "sustained compute" from
   `show_triangle()` (the `-DGPU_TRIANGLE` path of `gpu_submit.cpp`), with the
   2 x 16 MiB type-3 frame allocation and `SubmitFlip` + `WaitVblank` cadence
   from `src/demo_renderer.cpp`; see `NOTICE.md`.
-- **One frame at a time.** Each frame CPU-prefills the pattern surface with the
-  complement of the expected words, dispatches the same 64-thread-per-group
-  shader, submits, calls `sceAgcSuspendPoint`, waits on the GPU-written marker
-  under `fence_timeout_ms`, flips, and waits for the vblank. The whole pattern
-  region is verified from the CPU every `verify_every` frames and always after
-  the last one. No more than one submission is in flight.
+- **Frames are serialised; dispatches within a frame are not.** Each frame
+  CPU-prefills the pattern surface with the complement of the expected words,
+  then submits `queue_depth` identical-seed dispatches back to back (default 1,
+  clamp 1..4), calls `sceAgcSuspendPoint` after each, and fences each on its
+  own GPU-written marker under `fence_timeout_ms`. Only after every queued
+  dispatch has fenced does it flip and wait for the vblank, and only then does
+  the next frame prefetch. The whole pattern region is verified from the CPU
+  every `verify_every` frames and always after the last one. At depth 1 this is
+  the original one-submission-in-flight loop; at depth 4 the ring is never
+  asked to hold more than the proven limit.
 - **Bounded in both clocks.** `seconds` (0..86400) is a wall-clock limit and
   `frames` is an optional frame-count limit; the run stops at whichever comes
   first. `frames=0` means no frame limit and `seconds=0` means no time limit;
@@ -230,14 +234,16 @@ reproduce a game's allocations, but it separates "sustained compute" from
   `flip_timeout_s` re-arms the driver-call watchdog around the
   `SubmitFlip`/`WaitVblank` pair, so a console that stops presenting produces a
   `RESULT: SKIP flip stalled` and leaves the busy marker, rather than spinning.
-- **Records.** One line per frame:
-  `frame=<n> submit=<rc> suspend=<rc> fence_us=<n> flip=<rc> mismatches=<n>`;
-  ticks every `tick_s`:
+- **Records.** One line per queued dispatch:
+  `dispatch frame=<n> slot=<j> submit=<rc> suspend=<rc> fence_us=<n>
+  fenced=<0|1>`; one line per frame:
+  `frame=<n> submit=<rc> suspend=<rc> fence_us=<n> flip=<rc|skipped>
+  mismatches=<n> queue=<n> dispatches=<n>`; ticks every `tick_s`:
   `tick elapsed_s=<n> frames=<n> bytes=<n> mismatches=<n> fps=<n>`; and a final
   `frame_soak=frames=<n> bytes=<n> verified_bytes=<n> seconds=<n> fps=<n>
   mismatches=<n>` before the verdict. A frame that did not flip because its
-  submit or fence failed records `flip=0xffffffff`; a non-zero flip return is
-  counted as an error.
+  submit or fence failed records a negative flip code; a non-zero flip return
+  is counted as an error. `present=0` records `flip=skipped`.
 - **Size.** `size_mib` defaults to 4 and is clamped to 1..32. That is the range
   the compute path has evidence for; a larger request is not promoted to a
   default. The frame buffers are separate allocations, so the run records both
@@ -247,6 +253,58 @@ reproduce a game's allocations, but it separates "sustained compute" from
   timeout keeps the marker and releases nothing. The host suite pins the config
   parser, the frame/verify schedule and the summary arithmetic; VideoOut itself
   is only exercised on the console.
+
+### Power-targeted load: `kernel`, `queue_depth` and `present` (issue #50)
+
+Every payload test before #50 loaded the console to roughly **25 W**, while the
+crashing titles sat at **104–131 W** (`09-findings.md`; #50). The frame soak
+above proves presentation plus compute stays clean, but it does not put the GPU
+in the load regime where the crashes happen. Three changes make that regime
+reachable without pretending a payload is a game:
+
+- **`kernel=fill|burn`** (default `fill`). `fill` is the unchanged,
+  one-word-per-thread vram-pattern shader. `burn` is a second hand-written
+  gfx1030 shader (`payloads/vram-frame-soak/src/burn.s`): per thread, a
+  dependent integer chain (multiply, add, xor) that feeds the next iteration,
+  an FP chain that consumes the integer result and feeds itself, an `LDS` add,
+  and a strided global read plus a strided global write. `burn_iters`
+  (1..1000000, default 1000) controls the dependent loop, so dispatch time
+  scales with a parameter instead of only with grid size.
+- **`queue_depth=1..4`** (default 1). Each frame builds that many command
+  buffers and completion markers, submits them back to back, and then fences
+  each one under the same bounded deadline. A depth-1 loop spends most of its
+  time waiting on a fence; the depth is capped at four so the ring is never
+  asked to hold more submissions than the proven path can retire.
+- **`present=0|1`** (default 1). `present=0` skips VideoOut open, registration,
+  flip and vblank entirely, so a power run spends its time dispatching. It is
+  selected explicitly and recorded; a VideoOut failure at `present=1` is still
+  a `RESULT: SKIP`, never a quiet fall-through to `present=0`.
+
+Both kernels end with the same `seed + index` value in every surface word, so
+the CPU verifier and its prefill are unchanged. The burn kernel's global write
+half targets a 16 KiB scratch region inside the payload's own control
+allocation, not the verified surface: a racing write from another thread would
+otherwise make the expected pattern nondeterministic. Its read half and both
+walk indices are wrapped against the exact region sizes, so it cannot address
+anything the payload did not allocate.
+
+Kernel selection is explicit at run time. The payload embeds both binaries with
+`.incbin`; `kernel=burn` with an empty burn binary is
+`RESULT: SKIP kernel unavailable`, never a silent fall back to `fill`. A build
+assembles both shaders with the same `llvm-mc-18` / `llvm-objcopy-18`
+invocation; `make check` still never invokes the shader toolchain.
+
+The harness is part of the load model. `tools/vram-burn-in.sh` and
+`tools/vram-frame-burn-in.sh` poll `http://HOST:9100/metrics` on every poll and
+append `power_w=`, `fan=` and `temp_cpu=` to the tick line they print, using the
+exporter's real names (`ps5_power_watts`, `ps5_fan_duty_ratio`,
+`ps5_temperature_celsius{sensor="cpu"}`). Peak and mean watts go in the final
+summary and into the transcript. An unreachable exporter records
+`power=unknown` and does not fail the run. Above 85 °C `temp_cpu` the harness
+stops polling and records `ABORT thermal ...` in the transcript; it cannot kill
+the payload from the host, so the operator still supervises the console. A
+profile that declares `target_watts` above 90 W prints a warning before the
+run starts.
 
 ### Inter-submission strategies (issue #33)
 

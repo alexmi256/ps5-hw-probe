@@ -11,6 +11,25 @@
 #include <stdlib.h>
 #include <string.h>
 
+const char *vram_kernel_name(vram_kernel kernel)
+{
+    return kernel == VRAM_KERNEL_BURN ? "burn" : "fill";
+}
+
+int vram_kernel_select(vram_kernel requested, size_t fill_bytes,
+                       size_t burn_bytes, vram_kernel *out)
+{
+    size_t available = requested == VRAM_KERNEL_BURN ? burn_bytes : fill_bytes;
+
+    if (available == 0) {
+        return -1;
+    }
+    if (out != NULL) {
+        *out = requested;
+    }
+    return 0;
+}
+
 static const char *trim_left(const char *s, const char *end)
 {
     while (s < end && (*s == ' ' || *s == '\t' || *s == '\r' ||
@@ -145,6 +164,47 @@ static unsigned clamp_teardown_call(unsigned long long v)
                : (unsigned)v;
 }
 
+static unsigned clamp_burn_iters(unsigned long long v)
+{
+    if (v < VRAM_FRAME_CONFIG_BURN_ITERS_MIN) {
+        return VRAM_FRAME_CONFIG_BURN_ITERS_MIN;
+    }
+    if (v > VRAM_FRAME_CONFIG_BURN_ITERS_MAX) {
+        return VRAM_FRAME_CONFIG_BURN_ITERS_MAX;
+    }
+    return (unsigned)v;
+}
+
+static unsigned clamp_queue_depth(unsigned long long v)
+{
+    if (v < VRAM_FRAME_CONFIG_QUEUE_DEPTH_MIN) {
+        return VRAM_FRAME_CONFIG_QUEUE_DEPTH_MIN;
+    }
+    if (v > VRAM_FRAME_CONFIG_QUEUE_DEPTH_MAX) {
+        return VRAM_FRAME_CONFIG_QUEUE_DEPTH_MAX;
+    }
+    return (unsigned)v;
+}
+
+static unsigned clamp_present(unsigned long long v)
+{
+    return v > VRAM_FRAME_CONFIG_PRESENT_MAX ? VRAM_FRAME_CONFIG_PRESENT_MAX
+                                             : (unsigned)v;
+}
+
+static int parse_kernel(const char *s, const char *end, vram_kernel *out)
+{
+    if (key_matches(s, end, "fill")) {
+        *out = VRAM_KERNEL_FILL;
+        return 0;
+    }
+    if (key_matches(s, end, "burn")) {
+        *out = VRAM_KERNEL_BURN;
+        return 0;
+    }
+    return -1;
+}
+
 static int parse_log_mode(const char *s, const char *end, probe_log_mode *out)
 {
     if (key_matches(s, end, "append")) {
@@ -171,6 +231,10 @@ void vram_frame_config_init(vram_frame_config *cfg)
     cfg->fence_timeout_ms = VRAM_FRAME_CONFIG_DEFAULT_FENCE_TIMEOUT_MS;
     cfg->init_timeout_ms = VRAM_FRAME_CONFIG_DEFAULT_INIT_TIMEOUT_MS;
     cfg->teardown_call = VRAM_FRAME_CONFIG_DEFAULT_TEARDOWN_CALL;
+    cfg->kernel = VRAM_KERNEL_FILL;
+    cfg->burn_iters = VRAM_FRAME_CONFIG_DEFAULT_BURN_ITERS;
+    cfg->queue_depth = VRAM_FRAME_CONFIG_DEFAULT_QUEUE_DEPTH;
+    cfg->present = VRAM_FRAME_CONFIG_DEFAULT_PRESENT;
     cfg->log_mode = VRAM_FRAME_CONFIG_DEFAULT_LOG_MODE;
 }
 
@@ -267,6 +331,33 @@ int vram_frame_config_parse_line(vram_frame_config *cfg, const char *line,
             return -1;
         }
         cfg->teardown_call = clamp_teardown_call(v);
+        return 0;
+    }
+    if (key_matches(p, key_end, "kernel")) {
+        if (parse_kernel(val, val_end, &cfg->kernel) != 0) {
+            return -1;
+        }
+        return 0;
+    }
+    if (key_matches(p, key_end, "burn_iters")) {
+        if (parse_unsigned(val, val_end, &v) != 0) {
+            return -1;
+        }
+        cfg->burn_iters = clamp_burn_iters(v);
+        return 0;
+    }
+    if (key_matches(p, key_end, "queue_depth")) {
+        if (parse_unsigned(val, val_end, &v) != 0) {
+            return -1;
+        }
+        cfg->queue_depth = clamp_queue_depth(v);
+        return 0;
+    }
+    if (key_matches(p, key_end, "present")) {
+        if (parse_unsigned(val, val_end, &v) != 0) {
+            return -1;
+        }
+        cfg->present = clamp_present(v);
         return 0;
     }
     if (key_matches(p, key_end, "log_mode")) {

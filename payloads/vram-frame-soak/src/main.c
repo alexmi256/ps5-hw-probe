@@ -23,17 +23,32 @@
  *      unlimited within `frames`, and both zero is one frame — never an
  *      unbounded run.
  *
+ * Issue #50 adds the load controls. `kernel=fill|burn` selects the proven
+ * one-word-per-thread shader or the dependent burn loop (`src/burn.s`);
+ * `burn_iters` controls its per-thread iteration count. `queue_depth=1..4`
+ * builds, submits and fences that many dispatches per frame instead of idling
+ * on one, and `present=0` skips VideoOut, the flip and the vblank so a
+ * power-targeted run spends its time dispatching. The harness samples the
+ * console's exporter and records power, fan and CPU temperature beside these
+ * records; the payload itself reads no sensor.
+ *
  * Records:
  *
- *   frame=<n> submit=<rc> suspend=<rc> fence_us=<n> flip=<rc> mismatches=<n>
+ *   dispatch frame=<n> slot=<j> submit=<rc> suspend=<rc> fence_us=<n> fenced=<0|1>
+ *   frame=<n> submit=<rc> suspend=<rc> fence_us=<n> flip=<rc|skipped>
+ *         mismatches=<n> queue=<n> dispatches=<n>
  *   tick elapsed_s=<n> frames=<n> bytes=<n> mismatches=<n> fps=<n>
  *   frame_soak=frames=<n> bytes=<n> verified_bytes=<n> seconds=<n> fps=<n>
  *              mismatches=<n>
  *
- * VideoOut is not optional. If the open or registration fails the run says
- * `RESULT: SKIP videout open=<rc>` or `RESULT: SKIP videout register=<rc>` and
- * does not fall back to the non-presenting path: presenting frames is the whole
- * point of this payload.
+ * With present=1 VideoOut is not optional. If the open or registration fails
+ * the run says `RESULT: SKIP videout open=<rc>` or
+ * `RESULT: SKIP videout register=<rc>` and does not fall back to the
+ * non-presenting path: presenting frames is the whole point of that mode.
+ * present=0 is only ever selected explicitly.
+ *
+ * Selecting `kernel=burn` when the burn binary did not assemble is
+ * `RESULT: SKIP kernel unavailable`; it never falls back to fill.
  *
  * The VideoOut call order and parameter types are copied from castation:
  *
@@ -92,11 +107,27 @@
 #define CONTROL_BYTES (64u * 1024u)
 #define CODE_OFFSET 0x1000u
 #define PARAM_OFFSET 0x2000u
-#define MARKER_OFFSET 0x2010u
+#define PARAM_BYTES 0x28u
+#define MARKER_OFFSET 0x2040u
+#define MARKER_SLOT_BYTES 0x10u
+#define MAX_QUEUE_DEPTH 4u
 #define CMD_OFFSET 0x2100u
+#define CMD_SLOT_BYTES 0x400u
+/* The burn kernel's global write half lands here, not in the verified
+ * surface. 16 KiB of our own control region is enough to keep the walk in
+ * bounds and is never read by the verifier. */
+#define SCRATCH_OFFSET 0x4000u
+#define SCRATCH_BYTES (16u * 1024u)
+#define SCRATCH_WORDS (SCRATCH_BYTES / 4u)
 
-/* Completion-marker value base; each frame adds its 1-based index so a stale
- * marker from the previous frame cannot satisfy the next fence. */
+/* Prime stride for the burn kernel's global walk, in words. It is smaller
+ * than the smallest surface (1 MiB = 262144 words) and the scratch region
+ * (4096 words), which is what makes the kernel's single conditional subtract
+ * sufficient to keep every address in bounds. */
+#define BURN_STRIDE_WORDS 97u
+
+/* Completion-marker value base; each queued dispatch adds its 1-based index so
+ * a stale marker from an earlier dispatch cannot satisfy the next fence. */
 #define FENCE_MARKER_BASE 0x43415354u
 
 /*
@@ -157,9 +188,12 @@ int sceVideoOutWaitVblank(int handle);
 int sceVideoOutClose(int handle);
 
 /*
- * The shader binary produced by the build's llvm-mc-18 / llvm-objcopy-18 step.
- * `.incbin` is how castation's probes embed compute_fill.bin, and the path is
- * relative to the payload directory, which is make's cwd.
+ * The shader binaries produced by the build's llvm-mc-18 / llvm-objcopy-18
+ * step. `.incbin` is how castation's probes embed compute_fill.bin, and the
+ * path is relative to the payload directory, which is make's cwd. Both kernels
+ * are embedded, and `kernel=` chooses between them at run time; an empty
+ * binary makes that kernel unavailable rather than silently selecting the
+ * other one.
  */
 __asm__(".pushsection .rodata\n"
         ".global vram_frame_shader_start\n"
@@ -171,12 +205,45 @@ __asm__(".pushsection .rodata\n"
 extern const unsigned char vram_frame_shader_start[];
 extern const unsigned char vram_frame_shader_end[];
 
-/* Parameter block the shader loads: base address, pattern seed, word count. */
+__asm__(".pushsection .rodata\n"
+        ".global vram_frame_burn_start\n"
+        "vram_frame_burn_start:\n"
+        ".incbin \"build/burn.bin\"\n"
+        ".global vram_frame_burn_end\n"
+        "vram_frame_burn_end:\n"
+        ".popsection\n");
+extern const unsigned char vram_frame_burn_start[];
+extern const unsigned char vram_frame_burn_end[];
+
+/*
+ * Parameter block the shader loads. The fill kernel reads 0x00..0x0f; the
+ * burn kernel reads 0x00..0x23. The layout is shared by burn.s and this
+ * struct; the offsets in the comment there must stay in step.
+ */
 typedef struct {
-    uint64_t base;
-    uint32_t seed;
-    uint32_t count;
+    uint64_t base;         /* 0x00 surface the final pattern is written to */
+    uint32_t seed;         /* 0x08 first pattern word */
+    uint32_t count;        /* 0x0c surface words */
+    uint32_t iters;        /* 0x10 burn loop iterations per thread */
+    uint32_t stride;       /* 0x14 global walk stride, words */
+    uint64_t scratch_base; /* 0x18 burn scratch walk target */
+    uint32_t scratch_words;/* 0x20 scratch words */
+    uint32_t reserved;     /* 0x24 */
 } vram_params;
+
+_Static_assert(offsetof(vram_params, base) == 0x00, "params.base offset");
+_Static_assert(offsetof(vram_params, seed) == 0x08, "params.seed offset");
+_Static_assert(offsetof(vram_params, count) == 0x0c, "params.count offset");
+_Static_assert(offsetof(vram_params, iters) == 0x10, "params.iters offset");
+_Static_assert(offsetof(vram_params, stride) == 0x14, "params.stride offset");
+_Static_assert(offsetof(vram_params, scratch_base) == 0x18,
+               "params.scratch_base offset");
+_Static_assert(offsetof(vram_params, scratch_words) == 0x20,
+               "params.scratch_words offset");
+_Static_assert(PARAM_BYTES <= MARKER_OFFSET - PARAM_OFFSET,
+               "parameter block overlaps the completion markers");
+_Static_assert((SCRATCH_WORDS & (SCRATCH_WORDS - 1u)) == 0u,
+               "burn scratch index mask needs a power-of-two word count");
 
 static uint64_t now_us(void)
 {
@@ -273,7 +340,7 @@ static uint32_t *emit_reg(uint32_t *w, uint32_t reg, uint32_t value)
  */
 static size_t build_commands(uint32_t *w, uintptr_t code, uintptr_t params,
                              uintptr_t completion, unsigned long groups,
-                             uint32_t fence_value)
+                             uint32_t fence_value, uint32_t rsrc1)
 {
     uint32_t *start = w;
 
@@ -285,7 +352,14 @@ static size_t build_commands(uint32_t *w, uintptr_t code, uintptr_t params,
     w = emit_reg(w, 0x209, 1); /* threads z */
     w = emit_reg(w, 0x20c, (uint32_t)(code >> 8)); /* shader address lo */
     w = emit_reg(w, 0x20d, (uint32_t)(code >> 40)); /* shader address hi */
-    w = emit_reg(w, 0x212, 0xc02c0001u); /* 8 VGPRs, wave64, mem ordered */
+    /*
+     * COMPUTE_PGM_RSRC1. Fill: 8 VGPRs / 8 SGPRs, which is what the fill
+     * shader uses. Burn: 16 VGPRs / 16 SGPRs, because the loop keeps more
+     * per-lane state and reads the extended parameter block into s0..s12.
+     * The high half (wave64, mem ordered) is identical to the proven fill
+     * value.
+     */
+    w = emit_reg(w, 0x212, rsrc1);
     /* Two user SGPRs (parameter pointer) and the workgroup x ID in s2. */
     w = emit_reg(w, 0x213, (2u << 1) | (1u << 7));
     w = emit_reg(w, 0x215, 0); /* no artificial wave limit */
@@ -331,7 +405,10 @@ int main(void)
     vram_params *params = NULL;
     uint32_t fill_seed = 0;
     unsigned long groups = 0;
-    size_t code_bytes;
+    vram_kernel kernel = VRAM_KERNEL_FILL;
+    const unsigned char *shader_code = NULL;
+    size_t code_bytes = 0;
+    uint32_t rsrc1 = 0xc02c0001u; /* fill: 8 VGPRs / 8 SGPRs */
     int video = -1;
     int64_t frame_offset = -1;
     void *frame = NULL;
@@ -371,16 +448,48 @@ int main(void)
     probe_record("config=size_mib=%lu requested_size_mib=%llu seconds=%u "
                  "tick_s=%u frames=%llu verify_every=%u flip_timeout_s=%u "
                  "seed=%lu fence_timeout_ms=%u init_timeout_ms=%u "
-                 "teardown_call=%u log_mode=%s rejected=%lu",
+                 "teardown_call=%u kernel=%s burn_iters=%u queue_depth=%u "
+                 "present=%u log_mode=%s rejected=%lu",
                  (unsigned long)cfg.size_mib,
                  (unsigned long long)cfg.requested_size_mib, cfg.seconds,
                  cfg.tick_s, (unsigned long long)cfg.frames, cfg.verify_every,
                  cfg.flip_timeout_s, (unsigned long)cfg.seed,
                  cfg.fence_timeout_ms, cfg.init_timeout_ms, cfg.teardown_call,
-                 probe_log_mode_name(cfg.log_mode), (unsigned long)rejected);
+                 vram_kernel_name(cfg.kernel), cfg.burn_iters, cfg.queue_depth,
+                 cfg.present, probe_log_mode_name(cfg.log_mode),
+                 (unsigned long)rejected);
     probe_record("requested=%llu effective_mib=%lu",
                  (unsigned long long)cfg.requested_size_mib,
                  (unsigned long)cfg.size_mib);
+
+    /*
+     * Kernel selection is explicit. A build that did not assemble the burn
+     * binary must say so, not quietly run the fill kernel under the burn
+     * label: that would answer a different question than the one asked.
+     */
+    {
+        const size_t fill_bytes =
+            (size_t)(vram_frame_shader_end - vram_frame_shader_start);
+        const size_t burn_bytes =
+            (size_t)(vram_frame_burn_end - vram_frame_burn_start);
+
+        probe_record("kernel=%s available fill_bytes=%lu burn_bytes=%lu",
+                     vram_kernel_name(cfg.kernel), (unsigned long)fill_bytes,
+                     (unsigned long)burn_bytes);
+        if (vram_kernel_select(cfg.kernel, fill_bytes, burn_bytes, &kernel) !=
+            0) {
+            return probe_result(-1, "kernel unavailable");
+        }
+        if (kernel == VRAM_KERNEL_BURN) {
+            shader_code = vram_frame_burn_start;
+            code_bytes = burn_bytes;
+            rsrc1 = 0xc02c0043u; /* burn: 16 VGPRs / 16 SGPRs */
+        } else {
+            shader_code = vram_frame_shader_start;
+            code_bytes = fill_bytes;
+            rsrc1 = 0xc02c0001u; /* fill: 8 VGPRs / 8 SGPRs */
+        }
+    }
 
     fill_seed = vram_fill_seed(cfg.seed);
     probe_record("pattern=seed=0x%08x formula=seed+index rotation=per-frame",
@@ -521,19 +630,16 @@ int main(void)
         control_mapped = 1;
     }
 
-    /* 5. Copy the embedded shader into the control region and fill the
-     * parameter block. One word per 64-thread group, so the dispatch covers
-     * exactly surface_bytes / 4 words. */
-    code_bytes = (size_t)(vram_frame_shader_end - vram_frame_shader_start);
-    probe_record("shader=bytes=%lu builder=llvm-mc-18",
-                 (unsigned long)code_bytes);
+    /* 5. Copy the selected embedded shader into the control region and fill
+     * the parameter block. One word per 64-thread group, so the dispatch
+     * covers exactly surface_bytes / 4 words. */
+    probe_record("shader=kernel=%s bytes=%lu builder=llvm-mc-18",
+                 vram_kernel_name(kernel), (unsigned long)code_bytes);
     if (code_bytes == 0 || code_bytes > PARAM_OFFSET - CODE_OFFSET) {
-        snprintf(skip_reason, sizeof skip_reason,
-                 "shader binary missing or too large");
+        snprintf(skip_reason, sizeof skip_reason, "kernel unavailable");
         goto cleanup;
     }
-    memcpy((unsigned char *)control + CODE_OFFSET, vram_frame_shader_start,
-           code_bytes);
+    memcpy((unsigned char *)control + CODE_OFFSET, shader_code, code_bytes);
 
     groups = vram_dispatch_groups(surface_bytes);
     if (groups == 0 || groups > UINT32_MAX) {
@@ -545,16 +651,34 @@ int main(void)
     params->base = (uint64_t)(uintptr_t)surface;
     params->seed = fill_seed;
     params->count = (uint32_t)(surface_bytes / sizeof(uint32_t));
+    params->iters = cfg.burn_iters;
+    params->stride = BURN_STRIDE_WORDS;
+    params->scratch_base =
+        (uint64_t)(uintptr_t)((unsigned char *)control + SCRATCH_OFFSET);
+    params->scratch_words = SCRATCH_WORDS;
+    params->reserved = 0;
     probe_record("dispatch_plan groups=%lu words=%u threads_per_group=%u "
-                 "seconds=%u frames=%llu tick_s=%u verify_every=%u",
+                 "kernel=%s burn_iters=%u stride=%u scratch_words=%u "
+                 "queue_depth=%u present=%u seconds=%u frames=%llu tick_s=%u "
+                 "verify_every=%u",
                  groups, params->count, (unsigned)VRAM_WORDS_PER_GROUP,
+                 vram_kernel_name(kernel), params->iters, params->stride,
+                 params->scratch_words, cfg.queue_depth, cfg.present,
                  cfg.seconds, (unsigned long long)cfg.frames, cfg.tick_s,
                  cfg.verify_every);
 
     /* 6. VideoOut: open, allocate and register the frame buffers. This is
      * castation's gpu_probe_present.hpp `show_triangle()` sequence and the
      * demo_renderer.cpp allocation parameters. A failure here is a SKIP, not a
-     * quiet fall back to the compute-only path. */
+     * quiet fall back to the compute-only path.
+     *
+     * present=0 is the power-targeted mode: no VideoOut at all, so the run
+     * spends its time submitting dispatches instead of vblank waits. It is
+     * selected explicitly, never inferred from a VideoOut failure. */
+    if (cfg.present == 0) {
+        probe_record("videout=skipped present=0");
+        goto frame_loop;
+    }
     if (gpu_watchdog_arm_phase(cfg.init_timeout_ms, "videout open") != 0) {
         probe_record("watchdog=arm-failed phase=videout-open");
     }
@@ -653,9 +777,17 @@ int main(void)
         }
     }
 
-    /* 7. Frame loop: dispatch -> suspend -> bounded fence -> flip -> vblank.
-     * The whole pattern region is verified every verify_every frames and
-     * always after the last one. No more than one submission is in flight. */
+frame_loop:
+    /* 7. Frame loop: queue_depth dispatches -> suspend each -> bounded fence
+     * each -> optional flip and vblank. The whole pattern region is verified
+     * every verify_every frames and always after the last one.
+     *
+     * queue_depth dispatches are built first, then submitted back-to-back, then
+     * fenced. That is the point of the key: a depth-1 loop spends most of its
+     * time waiting on one fence, which is exactly the idle regime issue #50 is
+     * trying to leave. Every dispatch has its own command buffer, completion
+     * marker and bounded fence; the depth is clamped to 1..4 so the ring is
+     * never asked to hold more than four submissions. */
     sched.seconds = cfg.seconds;
     sched.frames = cfg.frames;
     sched.tick_s = cfg.tick_s;
@@ -667,77 +799,131 @@ int main(void)
         const uint64_t frame_index = state.frames;
         const uint32_t dispatch_seed =
             vram_dispatch_seed(cfg.seed, frame_index);
-        uint32_t fence_value =
-            FENCE_MARKER_BASE + (uint32_t)(frame_index + 1u);
-        volatile uint32_t *completion =
-            (volatile uint32_t *)((unsigned char *)control + MARKER_OFFSET);
+        volatile uint32_t *completion[MAX_QUEUE_DEPTH];
+        uint32_t fence_value[MAX_QUEUE_DEPTH];
+        uint32_t *cmd[MAX_QUEUE_DEPTH];
+        int submit_rc[MAX_QUEUE_DEPTH];
+        int suspend_rc[MAX_QUEUE_DEPTH];
+        int fenced[MAX_QUEUE_DEPTH];
+        uint64_t fence_us[MAX_QUEUE_DEPTH];
         vram_verify_result ver;
         gpu_submission desc;
-        uint32_t *cmd = (uint32_t *)((unsigned char *)control + CMD_OFFSET);
-        size_t cmd_words;
-        int rc;
-        int suspend_rc = 0;
-        int fenced = 0;
-        uint64_t fence_us = 0;
-        int flip_rc = -1; /* -1: not attempted because submit/fence failed */
+        size_t cmd_words = 0;
+        unsigned slot;
+        unsigned submitted = 0;
+        unsigned fenced_count = 0;
+        int first_submit_error = 0;
+        int first_suspend_error = 0;
+        uint64_t max_fence_us = 0;
+        int flip_rc = 0;
+        char flip_text[16];
         int done;
         int verify;
         size_t verify_mismatches = 0;
         uint64_t now;
 
+        /* One seed per frame, shared by every queued dispatch, so the final
+         * surface is the same pattern the verifier expects no matter which
+         * dispatch finished last. */
         vram_prefill(surface, surface_bytes, dispatch_seed);
         params->seed = dispatch_seed;
-        *completion = ~fence_value;
 
-        cmd_words = build_commands(cmd, (uintptr_t)((unsigned char *)control +
-                                                   CODE_OFFSET),
-                                   (uintptr_t)((unsigned char *)control +
-                                               PARAM_OFFSET),
-                                   (uintptr_t)completion, groups, fence_value);
+        for (slot = 0; slot < cfg.queue_depth; slot++) {
+            completion[slot] = (volatile uint32_t *)((unsigned char *)control +
+                                                    MARKER_OFFSET +
+                                                    slot * MARKER_SLOT_BYTES);
+            fence_value[slot] = FENCE_MARKER_BASE +
+                                (uint32_t)(frame_index * MAX_QUEUE_DEPTH) +
+                                slot + 1u;
+            cmd[slot] = (uint32_t *)((unsigned char *)control + CMD_OFFSET +
+                                     slot * CMD_SLOT_BYTES);
+            submit_rc[slot] = 0;
+            suspend_rc[slot] = 0;
+            fenced[slot] = 0;
+            fence_us[slot] = 0;
+            *completion[slot] = ~fence_value[slot];
+            cmd_words = build_commands(
+                cmd[slot],
+                (uintptr_t)((unsigned char *)control + CODE_OFFSET),
+                (uintptr_t)((unsigned char *)control + PARAM_OFFSET),
+                (uintptr_t)completion[slot], groups, fence_value[slot], rsrc1);
+        }
 
         cache_flush(control, CONTROL_BYTES);
         cache_flush(surface, surface_bytes);
 
-        if (gpu_watchdog_arm_phase(cfg.init_timeout_ms, "submit") != 0) {
-            if (!submit_watchdog_logged) {
-                probe_record("watchdog=arm-failed phase=submit");
+        for (slot = 0; slot < cfg.queue_depth; slot++) {
+            if (gpu_watchdog_arm_phase(cfg.init_timeout_ms, "submit") != 0) {
+                if (!submit_watchdog_logged) {
+                    probe_record("watchdog=arm-failed phase=submit");
+                    submit_watchdog_logged = 1;
+                }
+            } else if (!submit_watchdog_logged) {
+                probe_record("watchdog=armed phase=submit timeout_ms=%u",
+                             cfg.init_timeout_ms);
                 submit_watchdog_logged = 1;
             }
-        } else if (!submit_watchdog_logged) {
-            probe_record("watchdog=armed phase=submit timeout_ms=%u",
-                         cfg.init_timeout_ms);
-            submit_watchdog_logged = 1;
+
+            desc.words = cmd[slot];
+            desc.count = (uint32_t)cmd_words;
+            desc.flag = 0;
+            desc.pad[0] = 0;
+            desc.pad[1] = 0;
+            desc.pad[2] = 0;
+
+            probe_record("submit frame=%llu slot=%u rc=pending",
+                         (unsigned long long)(frame_index + 1u), slot);
+            submit_rc[slot] = gpu_submit_then_suspend(&ep, &desc,
+                                                      &suspend_rc[slot]);
+            gpu_watchdog_disarm();
+            submitted++;
+            if (suspend_rc[slot] != 0 && first_suspend_error == 0) {
+                first_suspend_error = suspend_rc[slot];
+            }
+            if (submit_rc[slot] != 0) {
+                submit_errors++;
+                if (first_submit_error == 0) {
+                    first_submit_error = submit_rc[slot];
+                }
+                /* Never submit over unknown state. */
+                break;
+            }
         }
 
-        desc.words = cmd;
-        desc.count = (uint32_t)cmd_words;
-        desc.flag = 0;
-        desc.pad[0] = 0;
-        desc.pad[1] = 0;
-        desc.pad[2] = 0;
-
-        probe_record("submit frame=%llu rc=pending",
-                     (unsigned long long)(frame_index + 1u));
-        rc = gpu_submit_then_suspend(&ep, &desc, &suspend_rc);
-        gpu_watchdog_disarm();
-        if (rc != 0) {
-            submit_errors++;
-        } else {
-            fenced = wait_for_u32(completion, fence_value,
-                                  cfg.fence_timeout_ms, &fence_us);
-            if (fenced) {
+        for (slot = 0; slot < submitted; slot++) {
+            if (submit_rc[slot] != 0) {
+                continue;
+            }
+            fenced[slot] = wait_for_u32(completion[slot], fence_value[slot],
+                                        cfg.fence_timeout_ms, &fence_us[slot]);
+            if (fenced[slot]) {
                 completed++;
+                fenced_count++;
+                if (fence_us[slot] > max_fence_us) {
+                    max_fence_us = fence_us[slot];
+                }
             } else {
                 timed_out = 1;
             }
+            probe_record("dispatch frame=%llu slot=%u submit=0x%08x "
+                         "suspend=0x%08x fence_us=%llu fenced=%d",
+                         (unsigned long long)state.frames, slot,
+                         (unsigned)submit_rc[slot], (unsigned)suspend_rc[slot],
+                         (unsigned long long)fence_us[slot], fenced[slot]);
         }
-        vram_frame_note_frame(&state, surface_bytes);
 
-        /* A flip is only attempted once the submission has fenced. If the
-         * console stops flipping, the watchdog converts the blocking
-         * SubmitFlip/WaitVblank into a RESULT line and leaves the busy marker
-         * set; "flip stalled" names the stage. */
-        if (rc == 0 && fenced) {
+        /* Count only dispatches that actually fenced: bytes that a failed
+         * submission could have written are not claimed as dispatched. */
+        vram_frame_note_frame(&state, surface_bytes * (uint64_t)fenced_count);
+
+        /* A flip is only attempted when present=1 and every queued dispatch
+         * fenced. If the console stops flipping, the watchdog converts the
+         * blocking SubmitFlip/WaitVblank into a RESULT line and leaves the busy
+         * marker set; "flip stalled" names the stage. */
+        if (cfg.present == 0) {
+            flip_rc = 0;
+        } else if (submitted == cfg.queue_depth &&
+                   fenced_count == cfg.queue_depth) {
             if (gpu_watchdog_arm_phase(cfg.flip_timeout_s * 1000u,
                                        "flip") != 0) {
                 if (!flip_watchdog_logged) {
@@ -765,11 +951,14 @@ int main(void)
                 flip_errors++;
             }
             buffer_index ^= 1u;
+        } else {
+            flip_rc = -1;
         }
 
         now = now_us();
         done = vram_frame_done(&state, &sched, now);
-        if (rc != 0 || !fenced || flip_rc != 0) {
+        if (submitted != cfg.queue_depth || fenced_count != cfg.queue_depth ||
+            (cfg.present != 0 && flip_rc != 0)) {
             done = 1; /* never submit over unknown state */
         }
         verify = vram_frame_verify_due(&state, &sched, done);
@@ -805,12 +994,20 @@ int main(void)
             }
         }
 
+        if (cfg.present == 0) {
+            snprintf(flip_text, sizeof flip_text, "skipped");
+        } else {
+            snprintf(flip_text, sizeof flip_text, "0x%08x",
+                     (unsigned)flip_rc);
+        }
         probe_record("frame=%llu submit=0x%08x suspend=0x%08x fence_us=%llu "
-                     "flip=0x%08x mismatches=%lu",
-                     (unsigned long long)state.frames, (unsigned)rc,
-                     (unsigned)suspend_rc, (unsigned long long)fence_us,
-                     (unsigned)(flip_rc < 0 ? -1 : flip_rc),
-                     (unsigned long)verify_mismatches);
+                     "flip=%s mismatches=%lu queue=%u dispatches=%u",
+                     (unsigned long long)state.frames,
+                     (unsigned)first_submit_error,
+                     (unsigned)first_suspend_error,
+                     (unsigned long long)max_fence_us, flip_text,
+                     (unsigned long)verify_mismatches,
+                     cfg.queue_depth, fenced_count);
 
         {
             uint64_t tick_now = now_us();
@@ -849,11 +1046,14 @@ int main(void)
                      (unsigned long long)state.verified_bytes, elapsed_s,
                      vram_frame_fps(&state, now),
                      (unsigned long long)state.mismatches);
-        probe_record("summary frames=%llu completed=%u size_mib=%lu groups=%lu "
-                     "mismatches=%llu submit_errors=%u flip_errors=%u "
-                     "fence_timeout=%d",
+        probe_record("summary frames=%llu dispatches=%u size_mib=%lu "
+                     "groups=%lu kernel=%s burn_iters=%u queue_depth=%u "
+                     "present=%u mismatches=%llu submit_errors=%u "
+                     "flip_errors=%u fence_timeout=%d",
                      (unsigned long long)state.frames, completed,
                      (unsigned long)used_mib, groups,
+                     vram_kernel_name(kernel), cfg.burn_iters,
+                     cfg.queue_depth, cfg.present,
                      (unsigned long long)state.mismatches, submit_errors,
                      flip_errors, timed_out);
 

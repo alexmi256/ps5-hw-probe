@@ -59,8 +59,56 @@ static void test_config_defaults(void)
           "default init_timeout_ms %u, want 5000", cfg.init_timeout_ms);
     CHECK(cfg.teardown_call == 0u, "default teardown_call %u, want 0",
           cfg.teardown_call);
+    CHECK(cfg.kernel == VRAM_KERNEL_FILL, "default kernel is not fill");
+    CHECK(cfg.burn_iters == 1000u, "default burn_iters %u, want 1000",
+          cfg.burn_iters);
+    CHECK(cfg.queue_depth == 1u, "default queue_depth %u, want 1",
+          cfg.queue_depth);
+    CHECK(cfg.present == 1u, "default present %u, want 1", cfg.present);
     CHECK(cfg.log_mode == PROBE_LOG_MODE_APPEND,
           "default log_mode is not append");
+}
+
+static void test_config_kernel(void)
+{
+    vram_frame_config cfg;
+
+    vram_frame_config_init(&cfg);
+    CHECK(PARSE(&cfg, "kernel=burn") == 0, "kernel=burn rejected");
+    CHECK(cfg.kernel == VRAM_KERNEL_BURN, "kernel=burn did not take");
+    CHECK(strcmp(vram_kernel_name(cfg.kernel), "burn") == 0,
+          "kernel name for burn is not \"burn\"");
+    CHECK(PARSE(&cfg, "kernel=fill") == 0, "kernel=fill rejected");
+    CHECK(cfg.kernel == VRAM_KERNEL_FILL, "kernel=fill did not take");
+    CHECK(strcmp(vram_kernel_name(cfg.kernel), "fill") == 0,
+          "kernel name for fill is not \"fill\"");
+    CHECK(PARSE(&cfg, "kernel=burn ") == 0,
+          "kernel=burn with trailing space rejected");
+    CHECK(cfg.kernel == VRAM_KERNEL_BURN, "kernel with trailing space lost");
+    CHECK(PARSE(&cfg, "kernel=blur") == -1,
+          "an unknown kernel was accepted");
+    CHECK(cfg.kernel == VRAM_KERNEL_BURN,
+          "a rejected kernel changed the selection");
+
+    /* Selecting a kernel that was not assembled is a SKIP, never a fall back
+     * to the other kernel. */
+    {
+        vram_kernel out = VRAM_KERNEL_FILL;
+
+        CHECK(vram_kernel_select(VRAM_KERNEL_BURN, 324u, 0u, &out) == -1,
+              "burn with no burn binary was selected");
+        CHECK(out == VRAM_KERNEL_FILL,
+              "a failed burn selection overwrote the output kernel");
+        CHECK(vram_kernel_select(VRAM_KERNEL_FILL, 0u, 324u, &out) == -1,
+              "fill with no fill binary was selected");
+        CHECK(vram_kernel_select(VRAM_KERNEL_FILL, 324u, 0u, &out) == 0,
+              "an available fill kernel was refused");
+        CHECK(out == VRAM_KERNEL_FILL, "fill selection returned the wrong kernel");
+        CHECK(vram_kernel_select(VRAM_KERNEL_BURN, 324u, 512u, &out) == 0,
+              "an available burn kernel was refused");
+        CHECK(out == VRAM_KERNEL_BURN,
+              "burn selection returned the wrong kernel");
+    }
 }
 
 static void test_config_size(void)
@@ -142,6 +190,35 @@ static void test_config_clamps(void)
     CHECK(PARSE(&cfg, "teardown_call=5") == 0, "teardown_call=5 rejected");
     CHECK(cfg.teardown_call == 1u, "teardown_call=5 was not clamped, got %u",
           cfg.teardown_call);
+
+    CHECK(PARSE(&cfg, "burn_iters=0") == 0, "burn_iters=0 rejected");
+    CHECK(cfg.burn_iters == 1u, "burn_iters=0 was not clamped, got %u",
+          cfg.burn_iters);
+    CHECK(PARSE(&cfg, "burn_iters=1000000") == 0,
+          "burn_iters=1000000 rejected");
+    CHECK(cfg.burn_iters == 1000000u,
+          "burn_iters=1000000 became %u", cfg.burn_iters);
+    CHECK(PARSE(&cfg, "burn_iters=1000001") == 0,
+          "burn_iters=1000001 rejected");
+    CHECK(cfg.burn_iters == 1000000u,
+          "burn_iters above the maximum was not clamped, got %u",
+          cfg.burn_iters);
+
+    CHECK(PARSE(&cfg, "queue_depth=0") == 0, "queue_depth=0 rejected");
+    CHECK(cfg.queue_depth == 1u, "queue_depth=0 was not clamped, got %u",
+          cfg.queue_depth);
+    CHECK(PARSE(&cfg, "queue_depth=4") == 0, "queue_depth=4 rejected");
+    CHECK(cfg.queue_depth == 4u, "queue_depth=4 became %u", cfg.queue_depth);
+    CHECK(PARSE(&cfg, "queue_depth=9") == 0, "queue_depth=9 rejected");
+    CHECK(cfg.queue_depth == 4u, "queue_depth=9 was not clamped, got %u",
+          cfg.queue_depth);
+
+    CHECK(PARSE(&cfg, "present=0") == 0, "present=0 rejected");
+    CHECK(cfg.present == 0u, "present=0 became %u", cfg.present);
+    CHECK(PARSE(&cfg, "present=1") == 0, "present=1 rejected");
+    CHECK(cfg.present == 1u, "present=1 became %u", cfg.present);
+    CHECK(PARSE(&cfg, "present=7") == 0, "present=7 rejected");
+    CHECK(cfg.present == 1u, "present=7 was not clamped, got %u", cfg.present);
 
     CHECK(PARSE(&cfg, "seed=0") == 0, "seed=0 rejected");
     CHECK(cfg.seed == 0ull, "seed=0 became %llu",
@@ -392,6 +469,7 @@ static void test_summary_arithmetic(void)
 int main(void)
 {
     test_config_defaults();
+    test_config_kernel();
     test_config_size();
     test_config_seconds_and_frames();
     test_config_clamps();

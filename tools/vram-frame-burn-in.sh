@@ -28,6 +28,18 @@
 # exactly one valid RESULT line, and the tools/run.sh transcript must name its
 # builder, SDK, SDK version and firmware (the header added in #31).
 #
+# Every poll also samples the console's exporter at http://HOST:9100/metrics and
+# appends `power_w= fan= temp_cpu=` to the tick line it prints. Peak and mean
+# watts are printed in the final summary and copied into the transcript. An
+# unreachable exporter records `power=unknown` and does not fail the run. If
+# temp_cpu rises above 85 °C the harness stops polling and records
+# `ABORT thermal ...` in the transcript; it cannot kill the payload from the
+# host, so the console may still need a power cycle.
+#
+# A profile may declare `target_watts=N`; a value above 90 W prints a warning
+# before the run starts, because sustained maximum load is a stress test on the
+# owner's hardware.
+#
 # Usage: vram-frame-burn-in.sh <profile.conf> [--host H] [--size-mib N]
 #                                             [--seconds N] [--frames N]
 #                                             [--flip-timeout-s S] [--poll S]
@@ -54,6 +66,8 @@ PROG="$(basename "$0")"
 . "$HERE/log-guard.sh"
 # shellcheck source=provenance.sh
 . "$HERE/provenance.sh"
+# shellcheck source=power-metrics.sh
+. "$HERE/power-metrics.sh"
 
 HOST=192.168.8.170
 FTP_PORT=2121
@@ -90,6 +104,11 @@ DEF_FRAMES=0
 DEF_VERIFY_EVERY=1
 DEF_FLIP_TIMEOUT_S=5
 DEF_SEED=24242
+DEF_KERNEL=fill
+DEF_BURN_ITERS=1000
+DEF_QUEUE_DEPTH=1
+DEF_PRESENT=1
+DEF_TARGET_WATTS=0
 DEF_LOG_MODE=append
 
 usage() {
@@ -114,6 +133,9 @@ usage() {
     printf '                 provenance summary (no console)\n'
     printf '  --verdict V    verdict for --check-evidence (default "RESULT: PASS")\n'
     printf '  --now EPOCH    clock for --check-log (default: now)\n'
+    printf '\nThe profile may set kernel=fill|burn, burn_iters, queue_depth=1..4,\n'
+    printf 'present=0|1 and target_watts. target_watts above 90 W warns before the\n'
+    printf 'run; temp_cpu above 85 C aborts it.\n'
     printf '\nExit: 0 = valid RESULT + named transcript, 3 = no valid evidence,\n'
     printf '75 = another run is still in flight (use --force to override).\n'
 }
@@ -231,6 +253,11 @@ TICK_S=$(cfg_get tick_s "$PROFILE" "$DEF_TICK_S")
 VERIFY_EVERY=$(cfg_get verify_every "$PROFILE" "$DEF_VERIFY_EVERY")
 FLIP_TIMEOUT_S=${FLIP_TIMEOUT_OVERRIDE:-$(cfg_get flip_timeout_s "$PROFILE" "$DEF_FLIP_TIMEOUT_S")}
 SEED=$(cfg_get seed "$PROFILE" "$DEF_SEED")
+KERNEL=$(cfg_get kernel "$PROFILE" "$DEF_KERNEL")
+BURN_ITERS=$(cfg_get burn_iters "$PROFILE" "$DEF_BURN_ITERS")
+QUEUE_DEPTH=$(cfg_get queue_depth "$PROFILE" "$DEF_QUEUE_DEPTH")
+PRESENT=$(cfg_get present "$PROFILE" "$DEF_PRESENT")
+TARGET_WATTS=$(cfg_get target_watts "$PROFILE" "$DEF_TARGET_WATTS")
 LOG_MODE=$(cfg_get log_mode "$PROFILE" "$DEF_LOG_MODE")
 
 if ! is_uint "$SIZE_MIB" || [ "$SIZE_MIB" -eq 0 ]; then
@@ -261,6 +288,26 @@ if ! is_uint "$SEED"; then
     printf '%s: seed must be a non-negative integer (got "%s")\n' "$PROG" "$SEED" >&2
     exit 64
 fi
+case "$KERNEL" in
+    fill|burn) : ;;
+    *) printf '%s: kernel must be fill or burn (got "%s")\n' "$PROG" "$KERNEL" >&2; exit 64 ;;
+esac
+if ! is_uint "$BURN_ITERS" || [ "$BURN_ITERS" -lt 1 ] || [ "$BURN_ITERS" -gt 1000000 ]; then
+    printf '%s: burn_iters must be 1..1000000 (got "%s")\n' "$PROG" "$BURN_ITERS" >&2
+    exit 64
+fi
+if ! is_uint "$QUEUE_DEPTH" || [ "$QUEUE_DEPTH" -lt 1 ] || [ "$QUEUE_DEPTH" -gt 4 ]; then
+    printf '%s: queue_depth must be 1..4 (got "%s")\n' "$PROG" "$QUEUE_DEPTH" >&2
+    exit 64
+fi
+if ! is_uint "$PRESENT" || [ "$PRESENT" -gt 1 ]; then
+    printf '%s: present must be 0 or 1 (got "%s")\n' "$PROG" "$PRESENT" >&2
+    exit 64
+fi
+if ! is_uint "$TARGET_WATTS"; then
+    printf '%s: target_watts must be a non-negative integer (got "%s")\n' "$PROG" "$TARGET_WATTS" >&2
+    exit 64
+fi
 if ! log_guard_mode_ok "$LOG_MODE"; then
     printf '%s: log_mode must be append or truncate (got "%s")\n' "$PROG" "$LOG_MODE" >&2
     exit 64
@@ -269,9 +316,10 @@ fi
 # Effective config, with overrides applied. Printed by --dry-run and uploaded
 # verbatim for a real run.
 effective_config() {
-    printf 'size_mib=%s\nseconds=%s\ntick_s=%s\nframes=%s\nverify_every=%s\nflip_timeout_s=%s\nseed=%s\nlog_mode=%s\n' \
+    printf 'size_mib=%s\nseconds=%s\ntick_s=%s\nframes=%s\nverify_every=%s\nflip_timeout_s=%s\nseed=%s\nkernel=%s\nburn_iters=%s\nqueue_depth=%s\npresent=%s\ntarget_watts=%s\nlog_mode=%s\n' \
         "$SIZE_MIB" "$RUN_SECONDS" "$TICK_S" "$FRAMES" "$VERIFY_EVERY" \
-        "$FLIP_TIMEOUT_S" "$SEED" "$LOG_MODE"
+        "$FLIP_TIMEOUT_S" "$SEED" "$KERNEL" "$BURN_ITERS" "$QUEUE_DEPTH" \
+        "$PRESENT" "$TARGET_WATTS" "$LOG_MODE"
 }
 
 if [ "$DRY_RUN" -eq 1 ]; then
@@ -279,11 +327,22 @@ if [ "$DRY_RUN" -eq 1 ]; then
     exit 0
 fi
 
+if [ "$TARGET_WATTS" -gt "$POWER_WARN_W" ]; then
+    printf '%s: WARNING: profile targets %s W, above %s W.\n' \
+        "$PROG" "$TARGET_WATTS" "$POWER_WARN_W" >&2
+    printf '%s: sustained maximum load is a stress test on the owner hardware; the\n' "$PROG" >&2
+    printf '%s: run is bounded by seconds/frames and aborts above %s C (temp_cpu).\n' \
+        "$PROG" "$POWER_THERMAL_LIMIT_C" >&2
+    printf '%s: stay with the console for the whole run.\n' "$PROG" >&2
+fi
+
 tmp_conf="$(mktemp)"
 tmp_log="$(mktemp)"
 tmp_block="$(mktemp)"
+tmp_power_watts="$(mktemp)"
+tmp_power_lines="$(mktemp)"
 run_transcripts="$(mktemp -d)"
-trap 'rm -f "$tmp_conf" "$tmp_log" "$tmp_block"; rm -rf "$run_transcripts"' EXIT
+trap 'rm -f "$tmp_conf" "$tmp_log" "$tmp_block" "$tmp_power_watts" "$tmp_power_lines"; rm -rf "$run_transcripts"' EXIT
 
 # Probe before use. A refused loader port is a normal state, not an exception:
 # refuse to start rather than half-configure a console we cannot reach.
@@ -299,9 +358,10 @@ if [ "$status_rc" -ne 0 ]; then
 fi
 
 printf '%s: console %s ready\n' "$PROG" "$HOST"
-printf '%s: profile=%s size_mib=%s seconds=%s frames=%s tick_s=%s verify_every=%s flip_timeout_s=%s log_mode=%s poll=%ss\n' \
+printf '%s: profile=%s size_mib=%s seconds=%s frames=%s tick_s=%s verify_every=%s flip_timeout_s=%s kernel=%s burn_iters=%s queue_depth=%s present=%s target_watts=%s log_mode=%s poll=%ss\n' \
     "$PROG" "$(basename "$PROFILE")" "$SIZE_MIB" "$RUN_SECONDS" "$FRAMES" \
-    "$TICK_S" "$VERIFY_EVERY" "$FLIP_TIMEOUT_S" "$LOG_MODE" "$POLL"
+    "$TICK_S" "$VERIFY_EVERY" "$FLIP_TIMEOUT_S" "$KERNEL" "$BURN_ITERS" \
+    "$QUEUE_DEPTH" "$PRESENT" "$TARGET_WATTS" "$LOG_MODE" "$POLL"
 
 command -v curl >/dev/null 2>&1 \
     || { printf '%s: curl is required for FTP transfer\n' "$PROG" >&2; exit 66; }
@@ -425,10 +485,71 @@ else
 fi
 end_epoch=$(( start_epoch + expected_s + 120 ))
 
+# Copy this run's log and transcript into captures/. Sets the globals `dest`
+# and `dest_transcript`; called on both the success and the thermal-abort path
+# so an aborted run still leaves the records that explain it.
+capture_run() {
+    log_guard_block "$tmp_log" "$RUN_ID" > "$tmp_block" 2>/dev/null \
+        || : > "$tmp_block"
+
+    ts="$(date +%Y%m%d-%H%M%S)"
+    base="$(basename "$PROFILE")"
+    base="${base%.conf}"
+    dest="$CAPTURES/${ts}-${base}.log"
+    cp "$tmp_log" "$dest"
+
+    transcript="$(find "$run_transcripts" -type f -name '*-vram-frame-soak.log' -print -quit 2>/dev/null || true)"
+    if [ -n "$transcript" ] && [ -f "$transcript" ]; then
+        dest_transcript="$CAPTURES/${ts}-${base}.transcript.log"
+        cp "$transcript" "$dest_transcript"
+    else
+        dest_transcript=
+    fi
+}
+
+# Append the power series and its peak/mean to the transcript copy. The
+# payload log is left untouched: it is the console's evidence, and the host's
+# samples belong beside it, not inside it.
+append_power_to_transcript() {
+    local path=$1
+    [ -n "$path" ] && [ -f "$path" ] || return 0
+    {
+        printf 'power summary %s\n' "$power_result"
+        cat "$tmp_power_lines"
+    } >> "$path"
+}
+
 verdict=""
 result_rc=3
+power_blind_logged=0
 
 while :; do
+    # Sample the exporter every poll. It is deliberately outside the log-fetch
+    # branch: a metrics outage is recorded as power=unknown and never stops the
+    # run, but the temperature guard must see a sample even when the log fetch
+    # fails.
+    sample_fields="$(power_fetch_fields "$HOST")"
+    if [ "$sample_fields" = "power=unknown" ] && [ "$power_blind_logged" -eq 0 ]; then
+        printf '%s: WARNING: exporter at %s:9100 is unavailable; power is not being recorded and the thermal guard is blind. Supervise the console.\n' \
+            "$PROG" "$HOST" >&2
+        printf 'power guard=unavailable reason=exporter-unreachable\n' \
+            >> "$tmp_power_lines"
+        power_blind_logged=1
+    fi
+    power_record_watts "$tmp_power_watts" "$sample_fields"
+    printf 'power ts=%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        "$sample_fields" >> "$tmp_power_lines"
+    sample_temp="$(power_field "$sample_fields" temp_cpu)"
+    if power_temp_exceeded "$sample_temp" "$POWER_THERMAL_LIMIT_C"; then
+        verdict="ABORT thermal temp_cpu=${sample_temp} threshold_c=${POWER_THERMAL_LIMIT_C}"
+        printf 'ABORT thermal temp_cpu=%s threshold_c=%s\n' \
+            "$sample_temp" "$POWER_THERMAL_LIMIT_C" >> "$tmp_power_lines"
+        printf '%s: %s\n' "$PROG" "$verdict" >&2
+        # Fetch the latest log once so the aborted run still leaves its tail.
+        ftp_get_log "$tmp_log" || true
+        break
+    fi
+
     if ! ftp_get_log "$tmp_log"; then
         # The fetch failed. If the console stopped answering entirely, stop for
         # good; otherwise wait a poll interval and try again (still bounded).
@@ -449,8 +570,14 @@ while :; do
             || : > "$tmp_block"
         tick_line="$(awk '/^tick / { last=$0 } END { print last }' "$tmp_block")"
         frame_line="$(awk '/^frame=/ { last=$0 } END { print last }' "$tmp_block")"
-        if [ -n "$tick_line" ]; then printf '  %s\n' "$tick_line"; fi
-        if [ -n "$frame_line" ]; then printf '  %s\n' "$frame_line"; fi
+        if [ -n "$tick_line" ]; then
+            printf '  %s %s\n' "$tick_line" "$sample_fields"
+        elif [ -n "$frame_line" ]; then
+            printf '  %s %s\n' "$frame_line" "$sample_fields"
+        else
+            printf '  power ts=%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+                "$sample_fields"
+        fi
     fi
 
     if [ "$(date +%s)" -ge "$end_epoch" ]; then
@@ -460,27 +587,21 @@ while :; do
     sleep "$POLL"
 done
 
+power_result="$(power_summary "$tmp_power_watts")"
+printf '%s: %s\n' "$PROG" "$power_result"
+
 if [ "$result_rc" -ne 0 ]; then
+    capture_run
+    append_power_to_transcript "$dest_transcript"
+    printf '%s: log -> %s\n' "$PROG" "$dest"
+    if [ -n "$dest_transcript" ]; then
+        printf '%s: transcript -> %s\n' "$PROG" "$dest_transcript"
+    fi
     printf '%s: %s\n' "$PROG" "$verdict" >&2
     exit 3
 fi
 
-log_guard_block "$tmp_log" "$RUN_ID" > "$tmp_block" 2>/dev/null \
-    || : > "$tmp_block"
-
-ts="$(date +%Y%m%d-%H%M%S)"
-base="$(basename "$PROFILE")"
-base="${base%.conf}"
-dest="$CAPTURES/${ts}-${base}.log"
-cp "$tmp_log" "$dest"
-
-transcript="$(find "$run_transcripts" -type f -name '*-vram-frame-soak.log' -print -quit 2>/dev/null || true)"
-if [ -n "$transcript" ] && [ -f "$transcript" ]; then
-    dest_transcript="$CAPTURES/${ts}-${base}.transcript.log"
-    cp "$transcript" "$dest_transcript"
-else
-    dest_transcript=
-fi
+capture_run
 
 # 6. Check the evidence inside this run's block. It must end in one valid
 #    RESULT line; the run.sh header must name builder, SDK, SDK version and
@@ -514,6 +635,8 @@ if [ "$count_bad" -eq 1 ]; then
     printf '%s: run %s has %s RESULT lines, want exactly 1\n' \
         "$PROG" "$RUN_ID" "$result_count" >&2
 fi
+
+append_power_to_transcript "$dest_transcript"
 
 soak_line="$(awk '/^frame_soak=/{ print; exit }' "$tmp_block")"
 verified="$(printf '%s\n' "$soak_line" \

@@ -23,6 +23,9 @@ BURN_IN="$ROOT/tools/burn-in.sh"
 VRAM_BURN_IN="$ROOT/tools/vram-burn-in.sh"
 FRAME_BURN_IN="$ROOT/tools/vram-frame-burn-in.sh"
 
+# shellcheck source=../tools/power-metrics.sh
+. "$ROOT/tools/power-metrics.sh"
+
 failures=0
 
 fail() {
@@ -657,6 +660,78 @@ case "$dry_frame" in
     *flip_timeout_s=5*) : ;;
     *) fail "vram-frame-burn-in.sh --dry-run lost flip_timeout_s=5" ;;
 esac
+
+# The issue #50 power profile must pass its load controls through unchanged.
+set +e
+dry_power="$(bash "$FRAME_BURN_IN" "$ROOT/configs/vram-power-1h.conf" \
+    --dry-run 2>&1)"
+rc=$?
+set -e
+case "$rc" in
+    0) : ;;
+    *) fail "vram-frame-burn-in.sh --dry-run (power profile) exited $rc" ;;
+esac
+for want in kernel=burn burn_iters=1000 present=0 queue_depth=2 target_watts=110; do
+    case "$dry_power" in
+        *"$want"*) : ;;
+        *) fail "vram-frame-burn-in.sh --dry-run lost $want" ;;
+    esac
+done
+
+# 6. Power sampling (#50). The formatting is pure text work, so it is pinned
+#    against the exporter's real shape without a console or an exporter.
+printf 'ps5_power_watts 108.144\nps5_fan_duty_ratio 0.1006\nps5_temperature_celsius{sensor="cpu"} 34\n' \
+    > "$tmp/metrics-full.txt"
+fields="$(power_parse_metrics < "$tmp/metrics-full.txt")"
+[ "$fields" = 'power_w=108.144 fan=0.1006 temp_cpu=34' ] \
+    || fail "power formatting is '$fields', want power_w=108.144 fan=0.1006 temp_cpu=34"
+[ "$(power_field "$fields" power_w)" = '108.144' ] \
+    || fail "power_field power_w did not extract 108.144"
+[ "$(power_field "$fields" temp_cpu)" = '34' ] \
+    || fail "power_field temp_cpu did not extract 34"
+
+# A metrics response with only some of the three: the absent fields are
+# unknown, and the sample is still a sample.
+printf 'ps5_power_watts 90\n' > "$tmp/metrics-partial.txt"
+fields="$(power_parse_metrics < "$tmp/metrics-partial.txt")"
+[ "$fields" = 'power_w=90 fan=unknown temp_cpu=unknown' ] \
+    || fail "partial power formatting is '$fields'"
+
+# No relevant metrics, or the exporter unreachable: power=unknown and no
+# failure.
+printf '# nothing here\n' > "$tmp/metrics-empty.txt"
+fields="$(power_parse_metrics < "$tmp/metrics-empty.txt")"
+[ "$fields" = 'power=unknown' ] \
+    || fail "empty metrics formatted as '$fields', want power=unknown"
+fields="$(power_fetch_fields 127.0.0.1 1)"
+[ "$fields" = 'power=unknown' ] \
+    || fail "a closed exporter formatted as '$fields', want power=unknown"
+
+# Peak and mean over the numeric samples. Non-numeric values are skipped.
+printf '100\n110.5\n90\n' > "$tmp/power-watts.txt"
+summary="$(power_summary "$tmp/power-watts.txt")"
+[ "$summary" = 'power_peak_w=110.500 power_mean_w=100.167 samples=3' ] \
+    || fail "power summary is '$summary'"
+printf '108.144\n' >> "$tmp/power-watts.txt"
+power_record_watts "$tmp/power-watts.txt" 'power=unknown'
+summary="$(power_summary "$tmp/power-watts.txt")"
+[ "$summary" = 'power_peak_w=110.500 power_mean_w=102.161 samples=4' ] \
+    || fail "unknown sample changed the power summary: '$summary'"
+summary="$(power_summary "$tmp/power-none.txt")"
+[ "$summary" = 'power_peak_w=unknown power_mean_w=unknown samples=0' ] \
+    || fail "missing power file summary is '$summary'"
+
+# The thermal guard is strict above the limit, and unknown data never aborts.
+power_temp_exceeded 86 85 || fail "86 C did not exceed the 85 C limit"
+if power_temp_exceeded 85 85; then
+    fail "85 C was treated as above the 85 C limit"
+fi
+if power_temp_exceeded unknown 85; then
+    fail "an unknown temperature aborted the thermal guard"
+fi
+if power_temp_exceeded '' 85; then
+    fail "a missing temperature aborted the thermal guard"
+fi
 
 if [ "$failures" -eq 0 ]; then
     printf 'tools: ps5-status + run.sh + burn-in.sh + vram-burn-in.sh + vram-frame-burn-in.sh smoke test OK\n'

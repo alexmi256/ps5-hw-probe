@@ -20,6 +20,12 @@
  * `seconds=0` means no time limit. Both zero is deliberately *not* unbounded:
  * it is one frame, the same way vram-pattern's `seconds=0, dispatches=1` is one
  * pass. The default is a bounded 60 s run.
+ *
+ * Issue #50 adds `kernel=fill|burn` (the light shader or the dependent burn
+ * loop), `burn_iters` (the loop count), `queue_depth=1..4` (back-to-back
+ * dispatches per frame, each with its own fence) and `present=0|1`
+ * (VideoOut/flip/vblank, or dispatch only). Selecting `burn` when its binary
+ * was not assembled is a run-time SKIP, never a fallback to fill.
  */
 
 #include <stddef.h>
@@ -44,6 +50,12 @@
 #define VRAM_FRAME_CONFIG_INIT_TIMEOUT_MS_MAX 60000u
 #define VRAM_FRAME_CONFIG_TEARDOWN_CALL_MIN 0u
 #define VRAM_FRAME_CONFIG_TEARDOWN_CALL_MAX 1u
+#define VRAM_FRAME_CONFIG_BURN_ITERS_MIN 1u
+#define VRAM_FRAME_CONFIG_BURN_ITERS_MAX 1000000u
+#define VRAM_FRAME_CONFIG_QUEUE_DEPTH_MIN 1u
+#define VRAM_FRAME_CONFIG_QUEUE_DEPTH_MAX 4u
+#define VRAM_FRAME_CONFIG_PRESENT_MIN 0u
+#define VRAM_FRAME_CONFIG_PRESENT_MAX 1u
 
 /* Defaults, applied when the file is absent or a key is missing. The default
  * run is bounded: 60 s, 4 MiB, one dispatch and one flip per frame. */
@@ -57,6 +69,36 @@
 #define VRAM_FRAME_CONFIG_DEFAULT_FENCE_TIMEOUT_MS 5000u
 #define VRAM_FRAME_CONFIG_DEFAULT_INIT_TIMEOUT_MS 5000u
 #define VRAM_FRAME_CONFIG_DEFAULT_TEARDOWN_CALL 0u
+#define VRAM_FRAME_CONFIG_DEFAULT_BURN_ITERS 1000u
+#define VRAM_FRAME_CONFIG_DEFAULT_QUEUE_DEPTH 1u
+#define VRAM_FRAME_CONFIG_DEFAULT_PRESENT 1u
+
+/*
+ * The work the shader does per thread. `fill` is the proven vram-pattern
+ * compute shader: one word written per thread, then exit. `burn` is the
+ * issue #50 kernel: a dependent integer and FP loop with LDS and a strided
+ * global read/write walk, so dispatch load scales with `burn_iters` rather
+ * than only with grid size. Both end with the same `seed + index` surface, so
+ * the verifier is unchanged.
+ */
+typedef enum {
+    VRAM_KERNEL_FILL = 0,
+    VRAM_KERNEL_BURN = 1
+} vram_kernel;
+
+/* "fill" or "burn"; never NULL for a valid enum value. */
+const char *vram_kernel_name(vram_kernel kernel);
+
+/*
+ * Decide whether the requested kernel was actually built. `fill_bytes` and
+ * `burn_bytes` are the sizes of the embedded shader binaries. Returns 0 and
+ * stores the kernel in *out when it is available; returns -1 when the selected
+ * kernel is absent. The caller must report `RESULT: SKIP kernel unavailable`
+ * rather than silently running the other kernel: a fill run labelled burn
+ * would answer a different question than the one asked.
+ */
+int vram_kernel_select(vram_kernel requested, size_t fill_bytes,
+                       size_t burn_bytes, vram_kernel *out);
 
 /*
  * log_mode defaults to append, preserving the #31 decision; the frame-soak
@@ -78,6 +120,10 @@ typedef struct {
     unsigned fence_timeout_ms;   /* completion-marker poll deadline, ms */
     unsigned init_timeout_ms;    /* AGC init/VideoOut watchdog deadline, ms */
     unsigned teardown_call;      /* 1 = actually call the AGC teardown symbols */
+    vram_kernel kernel;          /* fill (default) or burn */
+    unsigned burn_iters;         /* burn loop iterations per thread */
+    unsigned queue_depth;        /* dispatches submitted back-to-back per frame */
+    unsigned present;            /* 1 = flip and wait for vblank; 0 = dispatch only */
     probe_log_mode log_mode;     /* append (default) or truncate at open */
 } vram_frame_config;
 
@@ -106,8 +152,13 @@ void vram_frame_config_init(vram_frame_config *cfg);
  * [VRAM_FRAME_CONFIG_INIT_TIMEOUT_MS_MIN,
  * VRAM_FRAME_CONFIG_INIT_TIMEOUT_MS_MAX]; teardown_call to
  * [VRAM_FRAME_CONFIG_TEARDOWN_CALL_MIN,
- * VRAM_FRAME_CONFIG_TEARDOWN_CALL_MAX]; log_mode accepts only append|truncate;
- * the seed accepts any uint64_t.
+ * VRAM_FRAME_CONFIG_TEARDOWN_CALL_MAX]; kernel accepts only fill|burn;
+ * burn_iters to [VRAM_FRAME_CONFIG_BURN_ITERS_MIN,
+ * VRAM_FRAME_CONFIG_BURN_ITERS_MAX]; queue_depth to
+ * [VRAM_FRAME_CONFIG_QUEUE_DEPTH_MIN, VRAM_FRAME_CONFIG_QUEUE_DEPTH_MAX] and
+ * present to [VRAM_FRAME_CONFIG_PRESENT_MIN,
+ * VRAM_FRAME_CONFIG_PRESENT_MAX]; log_mode accepts only append|truncate; the
+ * seed accepts any uint64_t.
  */
 int vram_frame_config_parse_line(vram_frame_config *cfg, const char *line,
                                  size_t len);
