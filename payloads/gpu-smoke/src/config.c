@@ -83,11 +83,22 @@ static unsigned clamp_iterations(unsigned long long v)
     return (unsigned)v;
 }
 
+static int clamp_submit_mode(unsigned long long v)
+{
+    /* parse_unsigned rejects a sign, so v is already >= SUBMIT_MODE_MIN. */
+    if (v > (unsigned long long)GPU_CONFIG_SUBMIT_MODE_MAX) {
+        return GPU_CONFIG_SUBMIT_MODE_MAX;
+    }
+    return (int)v;
+}
+
 void gpu_config_init(gpu_config *cfg)
 {
     cfg->fence_timeout_ms = GPU_CONFIG_DEFAULT_FENCE_TIMEOUT_MS;
     cfg->iterations = GPU_CONFIG_DEFAULT_ITERATIONS;
     cfg->value_seed = GPU_CONFIG_DEFAULT_VALUE_SEED;
+    cfg->strategy = GPU_STRATEGY_PLAIN;
+    cfg->submit_mode = GPU_CONFIG_DEFAULT_SUBMIT_MODE;
 }
 
 int gpu_config_parse_line(gpu_config *cfg, const char *line, size_t len)
@@ -132,6 +143,22 @@ int gpu_config_parse_line(gpu_config *cfg, const char *line, size_t len)
             return -1;
         }
         cfg->value_seed = (uint64_t)v;
+        return 0;
+    }
+    if (key_matches(p, key_end, "strategy")) {
+        gpu_strategy strategy;
+
+        if (gpu_strategy_parse(val, (size_t)(val_end - val), &strategy) != 0) {
+            return -1;
+        }
+        cfg->strategy = strategy;
+        return 0;
+    }
+    if (key_matches(p, key_end, "submit_mode")) {
+        if (parse_unsigned(val, val_end, &v) != 0) {
+            return -1;
+        }
+        cfg->submit_mode = clamp_submit_mode(v);
         return 0;
     }
     return 0; /* unknown key */

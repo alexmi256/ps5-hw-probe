@@ -134,6 +134,38 @@ Shader compilation is a real dependency: the public `amdllpc` build must support
 `-gfxip=10.1.3`. Until that is in place `gpu-smoke` can only do clears and
 copies, which is still enough to exercise submission and completion.
 
+### Inter-submission strategies (issue #33)
+
+The suspend point fixed the first-submission-only behaviour on firmware 13.60,
+but the second and later submissions still never fence, and the reference
+implementation (`BrinooTk/castation` `gpu_repeat.cpp`) hangs identically. So
+`gpu-smoke` accepts a `strategy` config key (default `plain`) that selects one
+inter-submission experiment per hardware session:
+
+| strategy | what runs between submissions | what it tests |
+|---|---|---|
+| `plain` | nothing; submit → suspend → fence | the baseline the other strategies are compared against |
+| `wait_clear` | submit → suspend → bounded poll of `sceAgcDriverIsSuspendPointInFlight` until it reports not-in-flight → fence | whether the driver's suspend-point state clears before the next submission |
+| `reset` | `sceAgcDriverResetGc` before each iteration after the first | whether the graphics context needs an explicit reset between submissions |
+| `set_mode` | one `sceAgcSetSubmitMode(submit_mode)` before the loop | whether a different submission mode changes the completion behaviour |
+| `multi` | `sceAgcDriverSubmitDcb` on iteration 0, `sceAgcDriverAgrSubmitMultiDcbs` afterwards | whether the single-DCB submit entry point is what stops after the first call |
+
+`submit_mode` is configurable and clamped to the `int` range; `set_mode` records
+both the value and the return code. Every iteration writes one record:
+
+```
+iter=<n> api=<name> submit=<rc> suspend=<rc> strategy=<name> extra=<rc>
+```
+
+and a `rc=pending` line is written before every driver call (submit, suspend and
+any strategy-specific call), so a hang names its own location instead of leaving
+a blank tail. The AGC stubs have no headers: each optional symbol's arity is
+inferred and documented in `common/gpu-strategy.h`, and a symbol whose arity
+cannot be justified is resolved and recorded as present but never called. Every
+optional lookup is logged once as `dlsym=<name> result=ok|missing`; if the
+selected strategy needs a symbol that did not resolve, the run ends with
+`RESULT: SKIP strategy unavailable` rather than silently running `plain`.
+
 ### One GPU payload per boot, and the machinery that enforces it
 
 The graphics stack is not safe to re-drive within one boot. Measured on firmware

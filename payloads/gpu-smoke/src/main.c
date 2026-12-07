@@ -11,12 +11,16 @@
  *
  * Every submission is followed by the suspend point before the fence poll
  * (issue #29): without it only the first submission in a process executes.
- * The call order is owned by common/gpu.c, and a missing symbol is a SKIP.
+ * That is still not enough on firmware 13.60 — the reference implementation
+ * hangs the same way — so `strategy` selects one inter-submission experiment
+ * (issue #33): plain, wait_clear, reset, set_mode or multi. common/gpu.c owns
+ * the plain call order and common/gpu-strategy.c owns the experiments. A
+ * strategy whose optional symbols are missing is a SKIP, never a fallback.
  *
  * The loader passes no argv, so configuration comes from
  * /data/ps5-hw-probe/gpu-smoke.conf (see config.h): optional fence_timeout_ms,
- * iterations and value_seed lines. Defaults stand when the file is absent or a
- * key is missing.
+ * iterations, value_seed, strategy and submit_mode lines. Defaults stand when
+ * the file is absent or a key is missing.
  *
  * Non-destructive: only the direct-memory region this process allocated is
  * written. The verdict is written by common/probe.c; this file returns from
@@ -33,6 +37,7 @@
 #include <string.h>
 #include <time.h>
 
+#include "../../../common/gpu-strategy.h"
 #include "../../../common/gpu.h"
 #include "../../../common/probe.h"
 #include "config.h"
@@ -163,9 +168,12 @@ int main(void)
     void *agc = NULL;
     void *driver = NULL;
     gpu_entry_points ep;
+    gpu_strategy_ops strategy_ops;
     const char *skip;
     uint64_t state = 0;
     int init_rc;
+    int strategy_rc = 0;
+    int strategy_errors = 0;
     int64_t offset = -1;
     void *memory = NULL;
     uint32_t *words;
@@ -184,9 +192,11 @@ int main(void)
         return probe_result(-1, "cannot read %s", CONFIG_PATH);
     }
     probe_record("config=fence_timeout_ms=%u iterations=%u value_seed=%lu "
-                 "rejected=%lu",
+                 "strategy=%s submit_mode=%d rejected=%lu",
                  cfg.fence_timeout_ms, cfg.iterations,
-                 (unsigned long)cfg.value_seed, (unsigned long)rejected);
+                 (unsigned long)cfg.value_seed,
+                 gpu_strategy_name(cfg.strategy), cfg.submit_mode,
+                 (unsigned long)rejected);
 
     /* 1. Load the AGC modules and resolve the AGC entry points. Load by
      * basename with RTLD_LAZY, never by absolute path with RTLD_NOW (a known
@@ -226,6 +236,20 @@ int main(void)
         return probe_result(-1, "%s", skip);
     }
 
+    /* Resolve the optional strategy symbols once, before AGC is initialised,
+     * and refuse a strategy whose symbols are absent instead of quietly running
+     * plain. Every lookup is recorded as dlsym=<name> result=ok|missing. */
+    if (gpu_strategy_resolve(agc, driver, &strategy_ops) != 0) {
+        return probe_result(-1, "strategy unavailable");
+    }
+    skip = gpu_strategy_unavailable(&strategy_ops, cfg.strategy);
+    if (skip != NULL) {
+        probe_record("strategy=%s available=0",
+                     gpu_strategy_name(cfg.strategy));
+        return probe_result(-1, "%s", skip);
+    }
+    probe_record("strategy=%s available=1", gpu_strategy_name(cfg.strategy));
+
     /* 2. Initialise AGC. Non-zero is a FAIL; the code is the record above. */
     init_rc = ep.init(&state, (uint32_t)sizeof state);
     probe_record("agc_init=0x%08x", (unsigned)init_rc);
@@ -261,19 +285,32 @@ int main(void)
     words = (uint32_t *)memory;
     marker = (volatile uint64_t *)((unsigned char *)memory + MARKER_OFFSET);
 
-    /* 4 + 5. For each iteration: build a WRITE_DATA packet, submit it, call
-     * the suspend point, then wait on the marker with a bounded deadline and
-     * verify the readback. The suspend point is what lets the ring advance for
-     * the second and later submissions (issue #29). */
+    /* The one pre-loop strategy step: set_mode calls sceAgcSetSubmitMode with
+     * the configured value before any submission. The pending record is written
+     * before the call so a hang names it. */
+    if (gpu_strategy_begin(&strategy_ops, cfg.strategy, cfg.submit_mode,
+                           &strategy_rc) != 0) {
+        (void)sceKernelMunmap(memory, GPU_BYTES);
+        (void)sceKernelReleaseDirectMemory(offset, GPU_BYTES);
+        return probe_result(-1, "strategy unavailable");
+    }
+    if (strategy_rc != 0) {
+        strategy_errors++;
+    }
+
+    /* 4 + 5. For each iteration: build a WRITE_DATA packet, submit it through
+     * the selected strategy, then wait on the marker with a bounded deadline
+     * and verify the readback. The suspend point is called after every accepted
+     * submit (issue #29); the strategy decides what else happens between
+     * iterations (issue #33). */
     for (iter = 0; iter < cfg.iterations; iter++) {
         const uint64_t value = marker_value(cfg.value_seed, iter);
         const uintptr_t lo_addr = (uintptr_t)marker;
         const uintptr_t hi_addr = lo_addr + 4u;
         uint64_t elapsed = 0;
         uint64_t got;
-        int submit_rc = 0;
-        int suspend_rc = 0;
-        gpu_round_status status;
+        gpu_strategy_result sres;
+        gpu_strategy_status sstatus;
         fence_ctx fence;
 
         /* Reset the marker to the bitwise complement of the target value so a
@@ -316,19 +353,42 @@ int main(void)
             fence.timeout_ms = cfg.fence_timeout_ms;
             fence.elapsed_us = &elapsed;
 
-            status = gpu_submit_round(&ep, &desc, fence_marker, &fence,
-                                      &submit_rc, &suspend_rc);
+            sstatus = gpu_strategy_round(&ep, &strategy_ops, cfg.strategy,
+                                         iter, cfg.fence_timeout_ms, &desc,
+                                         fence_marker, &fence, &sres);
         }
 
-        probe_record("submit i=%u rc=0x%08x value=0x%llx", iter,
-                     (unsigned)submit_rc, (unsigned long long)value);
-        if (submit_rc != 0 || status == GPU_ROUND_NO_SUSPEND) {
+        /* One line per iteration says which API was called and the rc of every
+         * step, so a hang is always attributable to the iteration in flight. */
+        probe_record("iter=%u api=%s submit=%d suspend=%d strategy=%s "
+                     "extra=%d",
+                     iter, sres.api, sres.submit_rc, sres.suspend_rc,
+                     gpu_strategy_name(cfg.strategy), sres.extra_rc);
+
+        if (sstatus == GPU_STRATEGY_NO_SUSPEND ||
+            sstatus == GPU_STRATEGY_UNAVAILABLE) {
             errors++;
-            continue; /* no suspend point was called, so no record for it */
+            continue;
         }
-        probe_record("suspend i=%u rc=0x%08x", iter, (unsigned)suspend_rc);
+        if (sstatus == GPU_STRATEGY_WAIT_TIMEOUT) {
+            /* The driver still reports a suspend point in flight after the
+             * bounded wait. Do not stack another submission on top of it. */
+            errors++;
+            timed_out = 1;
+            probe_record("iter=%u strategy=wait_clear result=timeout "
+                         "last_rc=%d",
+                         iter, sres.extra_rc);
+            break;
+        }
+        if (sres.extra_rc != 0) {
+            strategy_errors++;
+        }
+        if (sstatus == GPU_STRATEGY_SUBMIT_ERROR) {
+            errors++;
+            continue;
+        }
 
-        if (status == GPU_ROUND_TIMEOUT) {
+        if (sstatus == GPU_STRATEGY_TIMEOUT) {
             errors++;
             timed_out = 1;
             got = *marker;
@@ -361,5 +421,5 @@ int main(void)
         (void)sceKernelReleaseDirectMemory(offset, GPU_BYTES);
     }
 
-    return probe_result(errors, NULL);
+    return probe_result(errors + strategy_errors, NULL);
 }

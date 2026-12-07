@@ -18,21 +18,34 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "../../../common/gpu-strategy.h"
+
 /* Clamp bounds. A value outside these is pulled back to the boundary. */
 #define GPU_CONFIG_FENCE_TIMEOUT_MS_MIN 1u
 #define GPU_CONFIG_FENCE_TIMEOUT_MS_MAX 60000u
 #define GPU_CONFIG_ITERATIONS_MIN 1u
 #define GPU_CONFIG_ITERATIONS_MAX 1000u
 
+/*
+ * submit_mode is passed to sceAgcSetSubmitMode as an int. The strategy call is
+ * only selected with strategy=set_mode; the value is clamped so a config typo
+ * cannot become an implementation-defined int conversion.
+ */
+#define GPU_CONFIG_SUBMIT_MODE_MIN 0
+#define GPU_CONFIG_SUBMIT_MODE_MAX 2147483647
+
 /* Defaults, applied when the file is absent or a key is missing. */
 #define GPU_CONFIG_DEFAULT_FENCE_TIMEOUT_MS 3000u
 #define GPU_CONFIG_DEFAULT_ITERATIONS 1u
 #define GPU_CONFIG_DEFAULT_VALUE_SEED 24242ull
+#define GPU_CONFIG_DEFAULT_SUBMIT_MODE 0
 
 typedef struct {
     unsigned fence_timeout_ms; /* fence/marker poll deadline, ms */
     unsigned iterations;       /* submit + verify cycles */
     uint64_t value_seed;       /* seed for the marker value */
+    gpu_strategy strategy;     /* inter-submission strategy, default plain */
+    int submit_mode;           /* value for strategy=set_mode */
 } gpu_config;
 
 /* Reset `cfg` to the defaults. */
@@ -48,8 +61,11 @@ void gpu_config_init(gpu_config *cfg);
  *
  * fence_timeout_ms is clamped to [GPU_CONFIG_FENCE_TIMEOUT_MS_MIN,
  * GPU_CONFIG_FENCE_TIMEOUT_MS_MAX]; iterations is clamped to
- * [GPU_CONFIG_ITERATIONS_MIN, GPU_CONFIG_ITERATIONS_MAX]; value_seed accepts
- * any uint64_t.
+ * [GPU_CONFIG_ITERATIONS_MIN, GPU_CONFIG_ITERATIONS_MAX]; submit_mode is
+ * clamped to [GPU_CONFIG_SUBMIT_MODE_MIN, GPU_CONFIG_SUBMIT_MODE_MAX];
+ * value_seed accepts any uint64_t. strategy must be one of plain, wait_clear,
+ * reset, set_mode or multi; an unknown name is rejected and leaves the field
+ * unchanged (the default is plain, and a strategy is never silently selected).
  */
 int gpu_config_parse_line(gpu_config *cfg, const char *line, size_t len);
 
