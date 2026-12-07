@@ -250,10 +250,23 @@ reproduce a game's allocations, but it separates "sustained compute" from
 
 ### Inter-submission strategies (issue #33)
 
-The suspend point fixed the first-submission-only behaviour on firmware 13.60,
-but the second and later submissions still never fence, and the reference
-implementation (`BrinooTk/castation` `gpu_repeat.cpp`) hangs identically. So
-`gpu-smoke` accepts a `strategy` config key (default `plain`) that selects one
+The packet-path submission (`WRITE_DATA` into a large allocation) never fences
+its second and later submissions on firmware 13.60. `sceAgcSuspendPoint` after
+every submit did not change that (#29, #32), and neither did any of the
+strategies below — every one of them blocked or silently dropped the second
+submission (#33).
+
+What did work was changing the *content* of the submission: a compute dispatch
+(#35) repeats indefinitely — 85 699 sequential dispatches in a one-hour soak,
+`submit_errors=0`, `mismatches=0`. So the suspend-point state is a packet-path
+symptom, not a general prerequisite, and the strategies below are diagnostics
+for that path rather than a live defect in the GPU path we now ship.
+
+The earlier claim that the reference implementation "hangs identically" was
+withdrawn: `gpu_repeat.cpp` in our run reported `repeat: completed=0/300` and
+exited, so it neither confirms nor refutes our observation.
+
+`gpu-smoke` keeps a `strategy` config key (default `plain`) that selects one
 inter-submission experiment per hardware session:
 
 | strategy | what runs between submissions | what it tests |
