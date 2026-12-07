@@ -13,8 +13,9 @@ repository: two `ram-pattern` runs, two `ram-soak` runs and one `gpu-smoke` run
 (`01-evidence.md:110-177`). `hello-log` has no stored hardware transcript.
 `gpu-soak` has no hardware run at all (#23). `vram-pattern` has been rebuilt on
 the compute-dispatch path (#35), but that path has no recorded hardware run yet;
-the earlier packet-path attempt stalled inside a driver call (#26). Do not read
-this document as a claim that every test has passed.
+the earlier packet-path attempt stalled inside a driver call (#26).
+`vram-frame-soak` (#45) is new and has no hardware run. Do not read this document
+as a claim that every test has passed.
 
 **Citation convention.** A factual statement is followed by a document line, a
 source file line, or an issue number. A statement with no citation is guidance
@@ -103,11 +104,11 @@ operational rule is therefore:
 > payload that hangs has left it, and the console needs a power cycle before the
 > next attempt (`02-architecture.md:173-176`).
 
-`gpu-smoke`, `gpu-soak` and `vram-pattern` implement this rule. Before their
-first AGC call they write `/data/ps5-hw-probe/gpu-busy`, and they remove it
-after a clean teardown (or when init was refused before anything was
-initialised) (`02-architecture.md`, "GPU path"; `common/gpu.c`). All three also
-check it before touching AGC.
+`gpu-smoke`, `gpu-soak`, `vram-pattern` and `vram-frame-soak` implement this
+rule. Before their first AGC call they write `/data/ps5-hw-probe/gpu-busy`, and
+they remove it after a clean teardown (or when init was refused before anything
+was initialised) (`02-architecture.md`, "GPU path"; `common/gpu.c`). All four
+also check it before touching AGC.
 
 The marker carries a boot identity as well as the payload that wrote it:
 
@@ -172,7 +173,7 @@ Build inside the container. The image is the reference environment
 make docker-build
 make docker-shell
 # now inside the container:
-for p in hello-log ram-pattern ram-soak gpu-smoke gpu-soak vram-pattern; do
+for p in hello-log ram-pattern ram-soak gpu-smoke gpu-soak vram-pattern vram-frame-soak; do
     make -C "payloads/$p"
 done
 ```
@@ -827,13 +828,133 @@ would not close the whole GPU question even after it runs.
 | `gpu-busy=kept reason=fence-timeout` | the stack may be wedged; reboot |
 | `RESULT: ...` | the verdict |
 
+### 2.7 `vram-frame-soak`
+
+**Status: new in #45; no hardware transcript yet.** It exists to answer the one
+question the compute-only tests cannot: do the same sustained dispatches stay
+clean when every one of them is followed by a VideoOut flip and vblank wait, the
+way a title presents frames? It is not a game and does not use a game's
+allocations, so a clean run would not close the title-path question; it would
+remove "presentation alone" from the list of triggers.
+
+**Exercises.** The proven `vram-pattern` compute dispatch plus a VideoOut frame
+loop. Per frame it CPU-prefills the `size_mib` region with the complement of the
+expected pattern, dispatches the same compute shader, calls
+`sceAgcSuspendPoint`, waits on a bounded GPU completion marker, flips a
+registered 1920x1080 buffer and waits for the next vblank. The whole pattern
+region is verified on the CPU every `verify_every` frames and always after the
+last one (`payloads/vram-frame-soak/src/main.c`).
+
+VideoOut is **not optional**. If the open or registration fails, the payload
+prints `RESULT: SKIP videout open=<rc>` or `RESULT: SKIP videout register=<rc>`
+and stops; it does not fall back to the non-presenting path, because the frame
+loop is the experiment (#45). The VideoOut sequence is castation's
+`gpu_probe_present.hpp` `show_triangle()` (the `-DGPU_TRIANGLE` build of
+`gpu_submit.cpp`), with the frame allocation and flip cadence from
+`demo_renderer.cpp`; see `NOTICE.md`.
+
+**Build.** The compute shader is vram-pattern's, assembled in the reference
+container with `llvm-mc-18` / `llvm-objcopy-18` and embedded with `.incbin`.
+`make check` stays host-only.
+
+```bash
+make docker-build
+make docker-shell
+make -C payloads/vram-frame-soak
+```
+
+**Check the marker first**, exactly as for the other GPU payloads (section 1.3).
+
+**Configure.** Defaults are 4 MiB, `seconds=60`, `frames=0` (no frame-count
+limit), `tick_s=60`, `verify_every=1`, `flip_timeout_s=5`, fence 5000 ms, init
+watchdog 5000 ms and no teardown calls
+(`payloads/vram-frame-soak/src/config.h`). `size_mib` is clamped to 1..32.
+`seconds` and `frames` are two independent limits; the run stops at whichever
+comes first. `frames=0` and `seconds=0` together mean one frame, never an
+unbounded run.
+
+```bash
+cat > /tmp/vram-frame-soak.conf <<'EOF'
+size_mib=4
+seconds=600
+tick_s=30
+frames=0
+verify_every=1
+flip_timeout_s=5
+seed=24242
+fence_timeout_ms=5000
+init_timeout_ms=5000
+teardown_call=0
+EOF
+put /data/ps5-hw-probe/vram-frame-soak.conf /tmp/vram-frame-soak.conf
+```
+
+For the acceptance run and the long run, use
+`tools/vram-frame-burn-in.sh configs/vram-frame-soak-10m.conf` or
+`configs/vram-frame-soak-1h.conf`. It keeps the run-id marker and the overlap
+refusal from #41: it uploads the profile, appends `run=<epoch>-<pid>
+profile=... size_mib=... seconds=...`, launches the payload, prints the newest
+tick and frame lines, and accepts a `RESULT:` only inside its own run block.
+The profiles set `log_mode=truncate`.
+
+**Run and fetch.**
+
+```bash
+truncate_log /data/probe-vram-frame-soak.log
+tools/run.sh payloads/vram-frame-soak/vram-frame-soak.elf --host "$HOST" --out transcripts || true
+wait_log /data/probe-vram-frame-soak.log /tmp/vram-frame-soak.log 600
+cat /tmp/vram-frame-soak.log
+```
+
+**Expected duration.** About the configured `seconds` plus the time to drain
+the logs; there is no hardware run yet. A stalled AGC or flip call is
+deadline-covered and produces `RESULT: SKIP submit stalled` or
+`RESULT: SKIP flip stalled`; a fence timeout keeps the busy marker.
+
+**Verdicts for this test.**
+
+| verdict | meaning here |
+|---|---|
+| `RESULT: PASS` | every frame fenced, every flip was accepted, and every verified region had `mismatches=0` |
+| `RESULT: SKIP videout open=<rc>` / `RESULT: SKIP videout register=<rc>` | VideoOut could not be opened or the frame buffer could not be registered; nothing about the frame loop was measured |
+| `RESULT: FAIL n errors` | a mismatch, a submit error, a flip error, or a fence timeout; `bad frame=... offset=... expected=... got=...` and `histogram frame=... count=...` say where |
+| `RESULT: SKIP ...` (other) | the test did not run: busy marker, modules/entry points missing, shader missing, allocation/map refused, AGC init refused, or the watchdog reported a stalled stage |
+
+**What a PASS would not prove.** It would prove that this payload's pattern
+region stays correct across sustained compute dispatches with a registered
+VideoOut buffer flipping every frame. It would not prove that a title's own
+render targets, shaders, swapchain or allocation layout are sound, and it would
+not exercise GPU *reads* at title scale. The crash evidence includes read faults
+and implausible virtual addresses (`01-evidence.md:49-59`); a clean frame soak
+does not explain those.
+
+**Lines that matter.**
+
+| line | why |
+|---|---|
+| `config=size_mib=... seconds=... frames=... verify_every=... flip_timeout_s=...` | what ran |
+| `gpu-busy=set` / `watchdog=armed ...` | the lifecycle guard is active |
+| `agc_init=0x00000000` | init succeeded |
+| `surface=allocate=...` / `surface=map=...` | the pattern region exists |
+| `control=allocate=...` / `control=map=...` | shader, parameters and command words exist separately |
+| `videout_open=0x...` | the VideoOut handle; a negative value is a SKIP, not a fallback |
+| `videout_frame=allocate=...` / `videout_frame=map=...` | the 2 x 16 MiB frame region |
+| `videout_register=0x...` | frame registration; non-zero is a SKIP |
+| `submit frame=... rc=pending` | written before the driver call; if it is the last line, this is the call that blocked |
+| `frame=... submit=... suspend=... fence_us=... flip=... mismatches=...` | one frame's call results, completion time and verify result |
+| `bad frame=... offset=... expected=... got=...` | the first eight failing words |
+| `tick elapsed_s=... frames=... bytes=... mismatches=... fps=...` | cumulative progress every `tick_s`, so a hang leaves a readable tail |
+| `frame_soak=frames=... bytes=... verified_bytes=... seconds=... fps=... mismatches=...` | the final totals and measured frame rate |
+| `gpu-busy=kept reason=fence-timeout` | the stack may be wedged; reboot |
+| `RESULT: ...` | the verdict |
+
 ---
 
 ## 3. Results so far
 
 Only the runs below are recorded. There is no hardware transcript for
-`hello-log` or `gpu-soak`, and `vram-pattern` has never produced a verdict. Do
-not fill the gaps by assumption.
+`hello-log`, `gpu-soak` or `vram-pattern`, and `vram-frame-soak` is new. Do not
+fill the gaps by assumption.
 
 | test | firmware | date (UTC) | size / parameters | bytes verified | verdict | source |
 |---|---|---|---|---|---|---|
@@ -845,6 +966,7 @@ not fill the gaps by assumption.
 | `gpu-smoke` | 13.60 | 2026-12-06 | 1 MiB direct, 1 iteration, fence 3000 ms, `value_seed=24242` | 8 B (one 64-bit marker) | **PASS**, fence 15.5 ms | `01-evidence.md:151-167`; #7 |
 | `gpu-soak` | - | - | - | - | **not run on hardware** | #23 |
 | `vram-pattern` | 13.60 | 2026-12-07 | attempt: 8 MiB, 256 markers; stalled inside submit | 0 (no verdict) | **BLOCKED**, no `RESULT:` | #26; #27; `02-architecture.md:116-123` |
+| `vram-frame-soak` | - | - | - | - | **not run on hardware** | #45 |
 
 The dates are the UTC dates on which the results were recorded in the issue
 comments and commits: #4 (2026-12-06 06:32Z), #7 (2026-12-06 13:29Z), #19
@@ -884,6 +1006,8 @@ second is the implication; the third is the next action.
 | `gpu-soak`: thousands of submissions complete, then a timeout | a sustained-traffic fault (#7 comment; `01-evidence.md:173-177`) | Quote the iteration, elapsed time and `max_fence_us`; rebuild and rerun with a longer `seconds`. This is the case the test exists for. |
 | `vram-pattern`: `markers_ok` is less than `markers`, or `stray_writes` is non-zero, while `ram-pattern` passes | the fault is on the GPU side of the memory controller (`04-delivery-plan.md:71`) | Save `bad offset=... kind=marker` or `kind=stray` and the histogram. A bad marker means the GPU did not write what it was told; a stray write means it wrote where it was not told. That difference is diagnostic. |
 | `vram-pattern`: `fence=timeout` | the submission did not complete; this is not yet a data verdict | Reboot. The marker is kept (`gpu-busy=kept`), so the next run will refuse until the console is power-cycled (`payloads/vram-pattern/src/main.c:546-554`). |
+| `vram-frame-soak`: `RESULT: SKIP videout open=...` or `videout register=...` | VideoOut could not be opened or the frame buffer could not be registered; the frame loop never ran | This is not a memory result. Check the display is connected and the console booted normally, then reboot before retrying (#45). |
+| `vram-frame-soak`: `frame=... flip=0x...` non-zero, or `RESULT: SKIP flip stalled` | the presentation side stopped accepting or completing flips while compute continued | Preserve the log. The busy marker is kept for a stalled flip; reboot and compare with the last `frame=` line (#45). |
 | every test clean, repeatedly | the fault is above the memory layer: driver, firmware or a title-specific path (`04-delivery-plan.md:72-77`) | Read the all-tests-pass subsection below before writing a conclusion. |
 
 ### 4.1 Which pattern failed
@@ -1097,6 +1221,10 @@ run; the seed is printed so it can be replayed (`00-brief.md:34`).
   `tools/vram-burn-in.sh` to run them, but no completed long hardware run has
   been recorded yet (#38). The delivery plan lists it as the last M4 test
   (`04-delivery-plan.md:29`).
+- **`vram-frame-soak` hardware evidence.** The frame loop is implemented and has
+  10-minute and 1-hour profiles plus `tools/vram-frame-burn-in.sh`, but it has
+  no hardware run yet (#45). Until it does, it cannot distinguish "presentation
+  is a trigger" from "presentation is not enough".
 - **Drawing and shaders.** None of the current tests compile or run a shader;
   `gpu-smoke` and `gpu-soak` submit `WRITE_DATA` packets only
   (`02-architecture.md:104-112`; #7). A shader test would need

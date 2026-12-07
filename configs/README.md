@@ -23,6 +23,25 @@ A `seconds=0` config is the single-pass mode: it runs `dispatches` submissions
 castation's `gpu_memory.cpp` found 32 MB timed out on every submission; a
 failure there is expected and is reported as such, not clamped away.
 
+## vram-frame-soak profiles (VideoOut + GPU side)
+
+Uploaded as `/data/ps5-hw-probe/vram-frame-soak.conf` and run with
+`tools/vram-frame-burn-in.sh`. `payloads/vram-frame-soak` puts the same compute
+dispatch into a VideoOut frame loop: one dispatch, one fence, one 1920x1080 flip
+and one vblank wait per frame, with the whole pattern region verified every
+`verify_every` frames.
+
+| profile | duration | size | verify_every | tick |
+|---|---|---|---|---|
+| `vram-frame-soak-10m.conf` | 10 minutes (600 s) | 4 MiB | every frame | 30 s |
+| `vram-frame-soak-1h.conf` | 1 hour (3600 s) | 4 MiB | every frame | 60 s |
+
+`size_mib` is clamped to 1..32. `frames=0` means no frame-count limit, so the
+run lasts `seconds`; `seconds=0` means no time limit, so the run lasts `frames`
+frames; both zero is one frame. VideoOut is required: an open or registration
+failure is `RESULT: SKIP videout open=...` or `... register=...`, never a silent
+fall back to the compute-only path.
+
 The GPU stack is one-shot per boot. Run one VRAM profile, read the verdict, then
 reboot before the next GPU payload. A fence timeout deliberately leaves the busy
 marker, so the next run refuses until the console is power-cycled.
@@ -113,6 +132,9 @@ tools/burn-in.sh configs/ram-soak-1h.conf --seconds 1800
 
 # GPU-side: same shape, different payload and log
 tools/vram-burn-in.sh configs/vram-soak-1h.conf --host 192.168.8.170
+
+# frame-loop GPU run (VideoOut + compute)
+tools/vram-frame-burn-in.sh configs/vram-frame-soak-10m.conf --host 192.168.8.170
 
 # a ten-minute smoke run of the 4 MiB profile
 tools/vram-burn-in.sh configs/vram-soak-1h.conf --seconds 600 --poll 30
