@@ -353,6 +353,31 @@ a **title-like submission sequence** points at the driver/ring.
 
 ---
 
+## 8. Fault recorder (issue #57)
+
+**Status: empty.** `tools/fault-recorder.py` samples `ps5-exporter` at 1 Hz and
+streams the kernel log across a real title run, so a crash can be bracketed in
+time instead of timed by hand. No capture has been recorded with it yet, so this
+section deliberately contains no result. Do not fill it from the pre-recorder
+evidence in §§1–5, and do not treat a recorder hint as a finding: the hints are
+observations with numbers, not verdicts.
+
+When a capture exists, record here, with the capture path:
+
+- date, firmware, title, and whether the failure was Mode A or Mode B;
+- time from first sample to fault, and the fault trigger
+  (`ps5_game_running` 1→0 or the matching klog line);
+- the fault code and every fault VA with its permission and raw word;
+- power at fault, the 10 s minimum/mean/slope, the temperature slope, and every
+  clock change in the window;
+- which hint the tool printed, with the numbers behind it, and explicitly what
+  the capture does **not** prove.
+
+Until that capture exists, the only accurate statement is: the recorder is
+ready, and it has not yet observed a real crash.
+
+---
+
 ## What this document does not claim
 
 - It does not claim the console's RAM or VRAM is healthy. It claims the tested

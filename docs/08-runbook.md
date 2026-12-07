@@ -1041,6 +1041,93 @@ It would not reproduce a title's command stream, allocation layout, shaders or
 render targets, and it would not by itself explain the crash. Its value is the
 power measurement attached to a known workload.
 
+### 2.9 Recording a real crash (issue #57)
+
+A payload cannot reach the regime where this console fails: the measured
+ceiling is about 40 W, while the crashing titles drew 104–131 W. The fault
+therefore has to be observed while a real title runs. `tools/fault-recorder.py`
+is the instrument for that. It is **read-only** — it scrapes the exporter on
+:9100 and reads the klog stream on :3232, and it never opens the loader, FTP, a
+block device, or another process — so it cannot interfere with a burn-in.
+
+Start with the exporter and `klogsrv` already loaded, before launching the
+title. Both channels must be live before the crash; starting one afterwards
+does not capture the fault.
+
+```bash
+# 1. Confirm the exporter answers and the console is idle.
+tools/ps5-status.sh --host 192.168.8.170
+curl -fsS http://192.168.8.170:9100/metrics | grep ps5_game_running
+
+# 2. Start the recorder. It samples at 1 Hz, streams the klog, and is bounded
+#    by --seconds (default 1800).
+tools/fault-recorder.py --host 192.168.8.170 --seconds 1800
+
+# 3. In the console UI, launch the title and play until it dies. Do not touch
+#    the power button for a clean (Mode A) crash.
+
+# 4. Let the recorder finish. It stops on the fault itself, or on Ctrl-C after
+#    the screen freezes. A hard freeze is Mode B; the recorder still has the
+#    timeline and klog up to the last line the host received.
+```
+
+The recorder watches for three signals:
+
+1. `ps5_game_running` changing from `1` to `0`.
+2. A klog line containing `0xa0d0c005`, `Unmapped page access`, or
+   `gc_check_gc_busy_with_block`.
+3. The exporter starting to fail mid-run after it had been answering; this is
+   recorded as `console_unreachable` at a timestamp, not written as a silent
+   end of file.
+
+A `1 -> 0` transition is a **trigger, not proof of a crash**. The operator may
+have quit the title. Confirm the title actually died (the `CE-108255-1` dialog,
+a matching klog exception, or the freeze) before calling the capture a fault.
+
+The capture lands in `captures/fault-<UTC>/`:
+
+| file | contents |
+|---|---|
+| `timeline.jsonl` | one JSON record per poll: host timestamp, power, every temperature sensor, every SoC clock domain, fan duty, CPU usage, game-running state, and any fault/unreachable event |
+| `klog.log` | every klog line prefixed with a host timestamp, flushed as it arrives |
+| `report.txt` | the fault block, the 30 s pre-fault table, the 10 s trends, the fault VAs parsed from the klog block, the hint, and the machine-readable line |
+
+The report ends with one line in this shape:
+
+```text
+fault= code= va= power_at_fault= power_min_10s= temp_slope= clocks_changed=
+```
+
+The hint is one of `power_sag_before_fault`, `clock_drop_before_fault`,
+`flat_power_and_clocks`, `fault_after_minutes`, or `insufficient_evidence` when
+the signals conflict. It is printed with the numbers that produced it, and it
+is **a hint, never a verdict**: it describes the capture, does not identify a
+cause, and does not prove a part is faulty.
+
+Exit codes are part of the contract:
+
+| exit | meaning |
+|---|---|
+| `0` | a capture was written: a fault was observed, or the deadline elapsed with no fault |
+| `2` | the exporter was unreachable at start; nothing was recorded and no capture directory was created |
+| `4` | the console stopped answering mid-run; the capture records `console_unreachable` |
+| `130` / `143` | Ctrl-C / SIGTERM with no fault observed; the capture is still written |
+
+Re-run the analysis of a saved capture without a console:
+
+```bash
+tools/fault-recorder.py --replay captures/fault-<UTC>/timeline.jsonl
+```
+
+That writes the same `report.txt` and prints it. It is useful when the capture
+needs to be re-read with a different `--bracket` or `--trend-window`.
+
+**What a capture does not prove.** It does not prove the title crashed, does not
+prove the fault is hardware, and does not separate bad memory from address
+translation or a driver defect. It brackets the event in time and records what
+the exporter and klog could see. The first real capture goes into issue #57;
+until then `docs/09-findings.md` deliberately has an empty section for it.
+
 ---
 
 ## 3. Results so far
@@ -1145,8 +1232,8 @@ anyone writes that conclusion:
    already ruled out by the measurements in `01-evidence.md:22` and `81-97`.
    A console that still crashes with a clean matrix is telling you the fault is
    not a plain CPU-visible memory fault and not a single-submission GPU hang;
-   the next evidence to collect is a real crash with `klogsrv` and the exporter,
-   not another repetition of the same test.
+   the next evidence to collect is a real crash with `klogsrv` and the exporter
+   (section 2.9), not another repetition of the same test.
 
 If all tests pass but the console still crashes, the honest conclusion is:
 **these component tests pass; the failure is above the layer they measure.** It

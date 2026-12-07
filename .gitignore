@@ -5,6 +5,8 @@ out/
 build/
 *.o
 *.d
+__pycache__/
+*.pyc
 captures/
 transcripts/
 .DS_Store

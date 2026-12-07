@@ -733,8 +733,25 @@ if power_temp_exceeded '' 85; then
     fail "a missing temperature aborted the thermal guard"
 fi
 
+# 7. fault-recorder (#57). The Python test owns the fixtures and a local HTTP
+#    server on 127.0.0.1; it never contacts a console. It covers the 1 -> 0
+#    transition, fault-line matching, bracket window, trend arithmetic, the
+#    synthetic power-sag report and the unreachable-console path.
+if ! command -v python3 >/dev/null 2>&1; then
+    fail "python3 is required for the fault-recorder host tests"
+else
+    set +e
+    fault_out="$(python3 -B "$ROOT/tests/host/test_fault_recorder.py" 2>&1)"
+    rc=$?
+    set -e
+    if [ "$rc" -ne 0 ]; then
+        printf '%s\n' "$fault_out" >&2
+        fail "fault-recorder host tests failed (exit $rc)"
+    fi
+fi
+
 if [ "$failures" -eq 0 ]; then
-    printf 'tools: ps5-status + run.sh + burn-in.sh + vram-burn-in.sh + vram-frame-burn-in.sh smoke test OK\n'
+    printf 'tools: ps5-status + run.sh + burn-in.sh + vram-burn-in.sh + vram-frame-burn-in.sh + fault-recorder smoke test OK\n'
     exit 0
 fi
 printf '%d check(s) failed\n' "$failures" >&2
