@@ -91,20 +91,26 @@ structure of [`ps5-agc-gears`](https://github.com/mpereiraesaa/ps5-agc-gears)
 fence/flip ownership):
 
 1. initialise AGC, obtain a graphics context;
-2. allocate a colour target through AGC direct memory;
-3. submit a clear (or a minimal draw) that writes a known pattern;
-4. call `sceAgcSuspendPoint` **immediately after every accepted submit**,
-   before polling the fence;
-5. wait on the fence that the submission returns;
-6. read the surface back through the CPU mapping and verify with the same
-   `common/patterns.c` code the RAM tests use.
+2. allocate a GPU-visible direct-memory region and map it;
+3. CPU-fill the region with a known pattern, so an unwritten word is visible;
+4. submit one `DISPATCH_DIRECT` of a hand-written compute shader that writes a
+   32-bit pattern over the region;
+5. call `sceAgcSuspendPoint` **immediately after every accepted submit**,
+   before polling the completion marker;
+6. wait on the GPU-written marker that the submission returns, with a bounded
+   deadline;
+7. read the region back through the CPU mapping and verify it with a
+   host-testable verifier (`payloads/vram-pattern/src/vram.c`, compiled a second
+   time by `tests/host`), the same discipline `common/patterns.c` gives the RAM
+   tests.
 
-Step 4 is not optional, and it is not a hint to the GPU to finish early. Without
+Step 5 is not optional, and it is not a hint to the GPU to finish early. Without
 it only the **first** submission in a process ever executes: later
 `sceAgcDriverSubmitDcb` calls return 0 but never fence and never write. That is
 measured on firmware 13.60 with `gpu-smoke iterations=4` (iteration 0 fences in
-13 ms, iterations 1–3 time out and leave the marker untouched) and
-`vram-pattern markers=4` (`markers_ok=1`). The reference implementation calls
+13 ms, iterations 1–3 time out and leave the marker untouched); the older
+packet-path `vram-pattern markers=4` run recorded `markers_ok=1` the same way.
+The reference implementation calls
 the suspend point after every submit for exactly this reason
 (`BrinooTk/castation tooling/probes/gpu_repeat.cpp:145-153`), and the console's
 own crash log — `suspendPoint() is not called for 45 seconds` — is the same
@@ -115,24 +121,66 @@ hardware fault.
 So `common/gpu.c` now owns the call order, not each payload: it resolves
 `sceAgcInit`, `sceAgcDriverSubmitDcb` and `sceAgcSuspendPoint` once
 (`dlsym=<name> result=ok|missing`), and `gpu_submit_round()` performs submit,
-suspend, fence in that order. A missing `sceAgcSuspendPoint` is
+suspend, fence in that order. `vram-pattern` uses `gpu_submit_then_suspend()`
+for the same reason and polls its own GPU-written marker afterwards. A missing
+`sceAgcSuspendPoint` is
 `RESULT: SKIP sceAgcSuspendPoint unavailable` before AGC is initialised —
 a run that only its first submission could execute says so instead of reporting
 a misleading partial pass.
 
-Step 5 is the actual GPU test: a ring timeout is exactly the
+Step 6 is the actual GPU test: a ring timeout is exactly the
 `GPU_FAULT_SUSPENDPOINT_TIMEOUT` the console already produces, so a submission
 that never fences is the same failure the games hit, reproduced under control.
 
-`vram-pattern` defaults to one marker pair per submission (`batch=1`), matching
-the proven `gpu-smoke` call. `batch` can group up to 32 markers into one
-`sceAgcDriverSubmitDcb` call for an explicit experiment; larger submissions are
-not a default because a single call carrying many packets is what wedged the
-stack in issue #26.
+### `vram-pattern`: the compute path (issue #35)
 
-Shader compilation is a real dependency: the public `amdllpc` build must support
-`-gfxip=10.1.3`. Until that is in place `gpu-smoke` can only do clears and
-copies, which is still enough to exercise submission and completion.
+The packet path could never fill a real region: a TYPE3 `WRITE_DATA` packet
+writes four bytes, so hundreds of packets had to share one submission, and that
+submission never executed. A compute shader dispatched from a payload is proven
+on this console — castation's `gpu-triangle.elf` verified 65 536 pixels
+(`GPU_TEXTURED_TRIANGLE_CONFIRMED`) — so `vram-pattern` is built on it.
+
+- **One dispatch per round.** `submit` → `suspend` → bounded fence → CPU verify
+  of the whole region; never more than one submission in flight. `dispatches`
+  (default 1, clamp 1..8) repeats the round, and the CPU prefill is rewritten
+  before each round so a round that does nothing cannot be masked by the one
+  before it.
+- **Small by default.** `size_mib` defaults to 1 and is clamped to 1..4. The
+  constant is evidence, not caution for its own sake: castation's
+  `gpu_memory.cpp` found 1 MiB worked while 32 MiB made every submission time
+  out with the dispatch held identical.
+- **One word per thread, 64 threads per group.** The shader reads a 16-byte
+  parameter block (base address, 32-bit pattern seed, word count) and writes
+  `seed + index` into each word. Word `i` naming its own index is what makes a
+  permuted write visible; a constant fill verifies clean under an address
+  permutation. `groups` is `ceil(words / 64)` — 4096 groups for 1 MiB.
+- **Record shape.** Each round writes
+  `dispatch=<n> groups=<n> size_mib=<n> submit=<rc> suspend=<rc>
+  fence_us=<n> mismatches=<n>`, then the first eight bad byte offsets with
+  `expected=`/`got=` and a 16-bucket mismatch histogram over the region. The
+  CPU prefill is the complement of the expected pattern, so every untouched
+  word is a mismatch rather than a coincidence.
+- **Shader build.** `payloads/vram-pattern/src/compute_fill.s` is gfx1030
+  assembly adapted from `BrinooTk/castation tooling/probes/compute_fill.s`
+  (GPL-3.0; see `NOTICE.md`). The payload Makefile assembles it with
+  `llvm-mc-18 -triple=amdgcn-amd-amdhsa -mcpu=gfx1030
+  -mattr=+wavefrontsize64,-wavefrontsize32 -filetype=obj`, extracts `.text`
+  with `llvm-objcopy-18 --dump-section`, and embeds the binary with `.incbin`,
+  the same invocation as castation's `tools/build-gpu-probe.sh`. Both tools
+  ship in the reference container's `llvm-18` package. The shader is a build
+  input, not a host-test input: `make check` never invokes `llvm-mc-18`.
+
+The command stream still uses the `SET_SH_REG` packets and the 16-byte
+submission descriptor proven by `gpu-submit`; only the work inside the
+submission changed. The command stream, shader code and completion marker live
+in a separate 64 KiB control region, so the verified surface contains nothing
+but the pattern.
+
+`amdllpc` is **not** needed for this path: the shader is hand-written assembly,
+so only an assembler is required. A *compiled* shader or a draw still needs the
+public `amdllpc` build to support `-gfxip=10.1.3`; until that is in place
+`gpu-smoke` can only do clears and copies, which is still enough to exercise
+submission and completion.
 
 ### Inter-submission strategies (issue #33)
 

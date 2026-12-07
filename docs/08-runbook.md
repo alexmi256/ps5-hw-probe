@@ -11,10 +11,10 @@ The engineering rules are in [`00-brief.md`](00-brief.md) and
 **Status at this commit.** Five hardware results are recorded in this
 repository: two `ram-pattern` runs, two `ram-soak` runs and one `gpu-smoke` run
 (`01-evidence.md:110-177`). `hello-log` has no stored hardware transcript.
-`gpu-soak` has no hardware run at all (#23). `vram-pattern` is blocked: its code
-is merged (#22) but the recorded hardware attempt stalled inside a driver call
-(#26), and the fix (#27) has not run on hardware. Do not read this document as
-a claim that every test has passed.
+`gpu-soak` has no hardware run at all (#23). `vram-pattern` has been rebuilt on
+the compute-dispatch path (#35), but that path has no recorded hardware run yet;
+the earlier packet-path attempt stalled inside a driver call (#26). Do not read
+this document as a claim that every test has passed.
 
 **Citation convention.** A factual statement is followed by a document line, a
 source file line, or an issue number. A statement with no citation is guidance
@@ -108,11 +108,11 @@ they write `/data/ps5-hw-probe/gpu-busy`, and they remove it after a clean
 teardown (or when init was refused before anything was initialised)
 (`02-architecture.md:127-133`; `common/gpu.c:16`, `63-85`;
 `payloads/gpu-soak/src/main.c:351-359`;
-`payloads/vram-pattern/src/main.c:283-291`). If a
+`payloads/vram-pattern/src/main.c`). If a
 previous run left the marker, they refuse with
 `RESULT: SKIP graphics stack previously wedged; reboot the console` before
 touching AGC (`payloads/gpu-soak/src/main.c:292-297`;
-`payloads/vram-pattern/src/main.c:224-229`). Presence is tested as "exists and
+`payloads/vram-pattern/src/main.c`). Presence is tested as "exists and
 is non-empty"; an empty file counts as absent (`common/gpu.c:49-61`).
 
 **`gpu-smoke` predates that machinery and does not participate in it.** Its
@@ -638,25 +638,30 @@ question `gpu-smoke` cannot answer (`04-delivery-plan.md:69`; #7 comment).
 
 ### 2.6 `vram-pattern`
 
-**Status: blocked.** The code is merged (#22), but there is no completed
-hardware run. The recorded attempt with `size_mib=8 markers=256` reached
+**Status: rebuilt on the compute path (#35); no hardware transcript yet for
+this path.** The code is merged, but no completed run has been recorded. The
+recorded packet-path attempt with `size_mib=8 markers=256` reached
 `gpu-busy=set`, `agc_init=0x00000000`, `alloc`, `surface=map` and `cmd=map`,
 then produced no further records: it stalled inside `sceAgcDriverSubmitDcb`
-(#26). The fix (#27) submits one marker pair per call by default and arms the
-watchdog around every driver call, but **it has not run on hardware** (#27). A
-completed `vram-pattern` transcript is still owed by #9.
+(#26). That path is gone; the compute dispatch is the one proven on this console
+(castation's `gpu-triangle.elf`, `GPU_TEXTURED_TRIANGLE_CONFIRMED`). A completed
+1 MiB transcript is the next thing owed.
 
-**Exercises.** The GPU side of GDDR6: CPU-fill a direct-memory surface with a
-seeded pattern, have the GPU write a distinct 64-bit sentinel into each of many
-evenly-spread marker slots, fence on the last marker, then verify every 8-byte
-word from the CPU so that markers must hold their sentinels, every non-marker
-slot must still hold the CPU pattern, and a GPU write anywhere else is reported
-as a stray write with its offset (`payloads/vram-pattern/src/main.c:1-42`,
-`361-520`; `payloads/vram-pattern/src/vram.c:47-101`). The command buffer is a
-separate allocation so it does not pollute the surface
-(`payloads/vram-pattern/src/main.c:327-359`).
+**Exercises.** The GPU side of GDDR6: CPU-fill a direct-memory surface with the
+complement of the expected pattern, dispatch one compute shader that writes a
+32-bit pattern over the whole region, fence on a GPU-written completion marker,
+then verify every 32-bit word from the CPU. The prefill is rewritten before
+every dispatch, so a round that does nothing is visible even after a clean one.
+A mismatch is reported with its byte offset, expected and got value, plus a
+16-bucket histogram over the region
+(`payloads/vram-pattern/src/main.c`; `payloads/vram-pattern/src/vram.c`). The
+shader code, parameter block, completion marker and command buffer live in a
+separate 64 KiB control region, so the verified surface contains only the
+pattern.
 
-**Build.**
+**Build.** The compute shader is assembled inside the reference container with
+`llvm-mc-18` / `llvm-objcopy-18` (part of the image's `llvm-18` package) and
+embedded with `.incbin`. `make check` stays host-only.
 
 ```bash
 make docker-build
@@ -664,8 +669,8 @@ make docker-shell
 make -C payloads/vram-pattern
 ```
 
-**Check the marker first.** It checks it itself (`payloads/vram-pattern/src/main.c:224-229`),
-but do not start if it is present:
+**Check the marker first.** It checks it itself, but do not start if it is
+present:
 
 ```bash
 if get /data/ps5-hw-probe/gpu-busy /tmp/gpu-busy 2>/dev/null && [ -s /tmp/gpu-busy ]; then
@@ -674,17 +679,16 @@ if get /data/ps5-hw-probe/gpu-busy /tmp/gpu-busy 2>/dev/null && [ -s /tmp/gpu-bu
 fi
 ```
 
-**Configure.** Defaults are 64 MiB, 2048 markers, `batch=1`, fence 5000 ms,
-init watchdog 5000 ms and no teardown calls
-(`payloads/vram-pattern/src/config.h:35-42`). Keep `batch=1` until a batch size
-has been validated on hardware: a single call carrying many packets is what
-wedged the stack in #26 (`02-architecture.md:104-108`).
+**Configure.** Defaults are 1 MiB, one dispatch, fence 5000 ms, init watchdog
+5000 ms and no teardown calls (`payloads/vram-pattern/src/config.h`). Grow
+`size_mib` only as an explicit experiment: it is clamped to 1..4, because
+castation's `gpu_memory.cpp` saw 1 MiB work while 32 MiB made every submission
+time out with the dispatch held identical.
 
 ```bash
 cat > /tmp/vram-pattern.conf <<'EOF'
-size_mib=64
-markers=2048
-batch=1
+size_mib=1
+dispatches=1
 seed=24242
 fence_timeout_ms=5000
 init_timeout_ms=5000
@@ -702,47 +706,48 @@ wait_log /data/probe-vram-pattern.log /tmp/vram-pattern.log 600
 cat /tmp/vram-pattern.log
 ```
 
-**Expected duration.** Not measured. At defaults the payload makes 2048
-submission calls, one marker pair each; a clean run has never been recorded. A
-stalled call is deadline-covered at `init_timeout_ms` (5 s) and should produce
-`RESULT: SKIP submit stalled` (`02-architecture.md:134-149`;
-`payloads/vram-pattern/src/main.c:437-460`). The 600 s wait is a guard, not an
-expectation.
+**Expected duration.** Not measured. At defaults the payload makes one
+submission covering 4096 groups of 64 words, then verifies 1 MiB from the CPU.
+A stalled call is deadline-covered at `init_timeout_ms` (5 s) and produces
+`RESULT: SKIP submit stalled` (`docs/02-architecture.md`, "GPU path"). The 600 s
+wait is a guard, not an expectation.
 
 **Verdicts for this test.**
 
 | verdict | meaning here |
 |---|---|
-| `RESULT: PASS` | the fence completed and every word verified: `markers_ok=markers`, `stray_writes=0`, no submit errors, no timeout (`payloads/vram-pattern/src/main.c:501-560`) |
-| `RESULT: FAIL n errors` | a marker was wrong, a stray write was found, a submit returned an error, or the fence timed out; `bad offset=... expected=... got=... kind=marker` (or `kind=stray`) and the histogram say where (`payloads/vram-pattern/src/vram.c:80-99`) |
-| `RESULT: SKIP ...` | the test did not run: busy marker, modules/entry points missing, allocation or map refused, marker selection failed, or `AGC init stalled` / `submit stalled` from the watchdog (`payloads/vram-pattern/src/main.c:224-305`, `437-460`) |
+| `RESULT: PASS` | every round fenced and `mismatches=0` for the whole region, with no submit errors and no timeout |
+| `RESULT: FAIL n errors` | a mismatch, a submit error, or a fence timeout; `bad dispatch=... offset=... expected=... got=...` and `histogram ... count=...` say where (`payloads/vram-pattern/src/vram.c`) |
+| `RESULT: SKIP ...` | the test did not run: busy marker, modules/entry points missing, shader binary missing or too large, allocation or map refused, AGC init refused, or `AGC init stalled` / `submit stalled` from the watchdog |
 
-**What a PASS would not prove.** It would prove GPU writes at 2048 marker slots
-and the absence of stray GPU writes in one allocation, verified by the CPU. It
-would not exercise GPU **reads** of that surface, shaders or draws, sustained
-traffic (`vram-soak`, #10), or every address in the allocation. The crash
-evidence includes GPU read faults as well as write faults
-(`01-evidence.md:49-59`), so a PASS here would not close the whole GPU question
-even after it runs.
+**What a PASS would not prove.** It would prove GPU writes across one 1 MiB
+allocation at one word per thread, verified by the CPU. It would not exercise
+GPU **reads** of that surface, compiled shaders or draws, sustained traffic
+(`vram-soak`, #10), or regions larger than `size_mib` (1..4 MiB) until those are
+run explicitly. The crash evidence includes GPU read faults as well as write
+faults (`01-evidence.md:49-59`), so a PASS here would not close the whole GPU
+question even after it runs.
 
 **Lines that matter.**
 
 | line | why |
 |---|---|
-| `config=size_mib=... markers=... batch=... seed=... fence_timeout_ms=... init_timeout_ms=... teardown_call=...` | what ran (`payloads/vram-pattern/src/main.c:212-218`) |
+| `config=size_mib=... dispatches=... seed=... fence_timeout_ms=... init_timeout_ms=... teardown_call=...` | what ran |
+| `pattern=seed=0x... formula=seed+index` | the pattern the shader writes |
 | `gpu-busy=set` | the lifecycle guard is active |
-| `watchdog=armed phase=submit timeout_ms=...` | every driver call has a deadline (`payloads/vram-pattern/src/main.c:437-446`) |
+| `watchdog=armed phase=submit timeout_ms=...` | every driver call has a deadline |
 | `agc_init=0x00000000` | init succeeded |
-| `alloc size_mib=... rc=...` | the allocation ladder (`common/gpu-lifecycle.c:107-130`) |
+| `alloc size_mib=... rc=...` | the allocation ladder (`common/gpu-lifecycle.c`) |
 | `surface=allocate=...` / `surface=map=...` | the pattern surface exists |
-| `cmd=allocate=...` / `cmd=map=...` | the command buffer exists separately |
-| `submit i=<n> batch=<n> rc=pending` | written before the call; if this is the last line, this is the call that blocked (`payloads/vram-pattern/src/main.c:455-460`) |
-| `submit i=<n> batch=<n> rc=0x...` | the call returned |
-| `fence=ok elapsed_us=...` / `fence=timeout ...` | completion of the last marker (`payloads/vram-pattern/src/main.c:485-499`) |
-| `markers=... size_mib=... submit=... fence_us=... markers_ok=... stray_writes=...` | the summary (`payloads/vram-pattern/src/main.c:506-512`) |
-| `bad offset=... expected=... got=... kind=marker` or `kind=stray` | the failing locations; note `kind` |
-| `stray_hist bucket=... offset=...-... count=...` | a wandering fault or a single region (`payloads/vram-pattern/src/main.c:522-531`) |
-| `gpu-busy=kept reason=fence-timeout` | the stack may be wedged; reboot (`payloads/vram-pattern/src/main.c:546-554`) |
+| `control=allocate=...` / `control=map=...` | shader, parameters and command words exist separately |
+| `shader=bytes=... builder=llvm-mc-18` | the embedded shader is present |
+| `dispatch_plan groups=... words=... threads_per_group=64` | how many words and groups |
+| `submit dispatch=<n> rc=pending` | written before the call; if this is the last line, this is the call that blocked |
+| `dispatch=<n> groups=... size_mib=... submit=0x... suspend=0x... fence_us=... mismatches=...` | one round: call results, completion time and mismatch count |
+| `bad dispatch=... offset=... expected=... got=...` | the first eight failing words |
+| `histogram dispatch=... bucket=... offset=...-... count=...` | a wandering fault or a single region |
+| `summary dispatches=... completed=... size_mib=... groups=... mismatches=... submit_errors=... fence_timeout=...` | the run totals |
+| `gpu-busy=kept reason=fence-timeout` | the stack may be wedged; reboot |
 | `RESULT: ...` | the verdict |
 
 ---
