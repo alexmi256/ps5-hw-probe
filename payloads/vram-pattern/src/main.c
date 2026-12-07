@@ -92,7 +92,7 @@
 #include "vram.h"
 
 #define CONFIG_PATH "/data/ps5-hw-probe/vram-pattern.conf"
-#define VERSION "0.4.0"
+#define VERSION "0.5.0"
 
 /* 16 KiB alignment, matching gpu-smoke's reference allocation. */
 #define ALIGNMENT 0x4000u
@@ -113,7 +113,13 @@
 #define FENCE_MARKER_BASE 0x43415354u
 
 /* Direct-memory syscalls, imported from libkernel (linked by default).
- * sceKernelAllocateMainDirectMemory is declared in common/gpu-lifecycle.h. */
+ * sceKernelAllocateMainDirectMemory is declared in common/gpu-lifecycle.h.
+ * The general entry point takes the explicit search range; the stubs export
+ * both symbols, and the arity below is the public PS4/PS5 libkernel ABI. */
+int sceKernelAllocateDirectMemory(int64_t search_start, int64_t search_end,
+                                  size_t len, size_t alignment,
+                                  int memory_type, int64_t *offset);
+size_t sceKernelGetDirectMemorySize(void);
 int sceKernelMapDirectMemory(void **address, size_t len, int prot, int flags,
                              int64_t offset, size_t alignment);
 int sceKernelMunmap(void *address, size_t len);
@@ -276,6 +282,24 @@ typedef struct {
     uint64_t mismatches; /* words this region failed, accumulated */
 } region_slot;
 
+/*
+ * Allocate one GPU-visible region through the configured entry point. `direct`
+ * names the general search-range call explicitly; `main` uses the convenience
+ * form the payload has always used. They request the same range, but keeping
+ * the choice visible is what lets a 48/64 MiB run say which symbol the
+ * 32-64 MiB wall was measured on (issue #58).
+ */
+static int allocate_gpu_region(vram_alloc alloc, size_t bytes, int64_t *offset)
+{
+    if (alloc == VRAM_ALLOC_MAIN) {
+        return sceKernelAllocateMainDirectMemory(bytes, ALIGNMENT, 0x0c,
+                                                 offset);
+    }
+    return sceKernelAllocateDirectMemory(
+        0, (int64_t)sceKernelGetDirectMemorySize(), bytes, ALIGNMENT, 0x0c,
+        offset);
+}
+
 static void release_regions(region_slot *regions, unsigned count)
 {
     unsigned i;
@@ -338,11 +362,11 @@ int main(void)
     if (probe_open_mode("vram-pattern", VERSION, cfg.log_mode) != 0) {
         return 1;
     }
-    probe_record("config=size_mib=%lu requested_size_mib=%llu regions=%u "
-                 "dispatches=%u seconds=%u tick_s=%u verify_every=%u seed=%lu "
-                 "fence_timeout_ms=%u init_timeout_ms=%u teardown_call=%u "
-                 "log_every=%u log_mode=%s rejected=%lu",
-                 (unsigned long)cfg.size_mib,
+    probe_record("config=allocator=%s size_mib=%lu requested_size_mib=%llu "
+                 "regions=%u dispatches=%u seconds=%u tick_s=%u verify_every=%u "
+                 "seed=%lu fence_timeout_ms=%u init_timeout_ms=%u "
+                 "teardown_call=%u log_every=%u log_mode=%s rejected=%lu",
+                 vram_alloc_name(cfg.alloc), (unsigned long)cfg.size_mib,
                  (unsigned long long)cfg.requested_size_mib, cfg.regions,
                  cfg.dispatches, cfg.seconds, cfg.tick_s, cfg.verify_every,
                  (unsigned long)cfg.seed, cfg.fence_timeout_ms,
@@ -354,6 +378,10 @@ int main(void)
                  (unsigned long long)cfg.requested_size_mib,
                  (unsigned long)cfg.size_mib, cfg.regions,
                  (unsigned long long)cfg.requested_size_mib * cfg.regions);
+    probe_record("allocator=%s direct_memory_size_mib=%llu",
+                 vram_alloc_name(cfg.alloc),
+                 (unsigned long long)(sceKernelGetDirectMemorySize() /
+                                      (1024u * 1024u)));
     if (cfg.requested_size_mib > VRAM_CONFIG_CASTATION_TIMEOUT_MIB) {
         probe_record("warning=size_over_32 requested_mib=%llu "
                      "effective_mib=%lu reference=castation/gpu_memory.cpp "
@@ -460,12 +488,26 @@ int main(void)
         int alloc_rc;
         int map_rc;
 
-        alloc_rc = sceKernelAllocateMainDirectMemory(bytes, ALIGNMENT, 0x0c,
-                                                     &slot->offset);
+        alloc_rc = allocate_gpu_region(cfg.alloc, bytes, &slot->offset);
         slot->alloc_rc = (unsigned)alloc_rc;
-        probe_record("region=%u allocate=0x%08x requested_mib=%lu offset=0x%llx",
-                     r, slot->alloc_rc, (unsigned long)cfg.size_mib,
+        probe_record("region=%u allocator=%s allocate=0x%08x "
+                     "requested_mib=%lu offset=0x%llx",
+                     r, vram_alloc_name(cfg.alloc), slot->alloc_rc,
+                     (unsigned long)cfg.size_mib,
                      (unsigned long long)slot->offset);
+        if (cfg.size_mib > VRAM_CONFIG_CASTATION_TIMEOUT_MIB) {
+            if (alloc_rc == 0) {
+                probe_record("region=%u allocator=%s wall_mib=32-64 "
+                             "result=beaten obtained_mib=%lu",
+                             r, vram_alloc_name(cfg.alloc),
+                             (unsigned long)cfg.size_mib);
+            } else {
+                probe_record("region=%u allocator=%s wall_mib=32-64 "
+                             "result=refused rc=0x%08x",
+                             r, vram_alloc_name(cfg.alloc),
+                             (unsigned)alloc_rc);
+            }
+        }
         if (alloc_rc != 0) {
             continue;
         }
@@ -521,11 +563,13 @@ int main(void)
      * command buffer). Kept out of the pattern regions so the whole of each
      * region is pattern and the verifier needs no exclusions. */
     {
-        int alloc_rc = sceKernelAllocateMainDirectMemory(
-            CONTROL_BYTES, ALIGNMENT, 0x0c, &control_offset);
+        int alloc_rc = allocate_gpu_region(cfg.alloc, CONTROL_BYTES,
+                                           &control_offset);
 
-        probe_record("control=allocate=0x%08x offset=0x%llx bytes=%lu",
-                     (unsigned)alloc_rc, (unsigned long long)control_offset,
+        probe_record("control=allocator=%s allocate=0x%08x offset=0x%llx "
+                     "bytes=%lu",
+                     vram_alloc_name(cfg.alloc), (unsigned)alloc_rc,
+                     (unsigned long long)control_offset,
                      (unsigned long)CONTROL_BYTES);
         if (alloc_rc != 0) {
             release_regions(regions, cfg.regions);

@@ -83,10 +83,12 @@ therefore report the window on every summary:
 
 - `ram-soak` obtains `segments` (1..8) separate regions of `segment_mib`
   (1..4096 MiB) each and cycles the patterns across all of them under one
-  deadline. Its summary carries `segments=<obtained>/<requested>`,
-  `coverage_mib=` and `coverage_pct=` against a 16 GiB (16384 MiB) denominator.
-  A segment that cannot be allocated is recorded with its `alloc=` code and the
-  run continues over the segments that did succeed.
+  deadline. Its summary names `pool=direct|flexible`, then
+  `segments=<obtained>/<requested>`, `coverage_mib=` and `coverage_pct=`
+  against a 16 GiB (16384 MiB) denominator. A segment that cannot be allocated
+  is recorded with its `alloc=` code and the run continues over the segments
+  that did succeed; the flexible path uses `chunk=` records for the same
+  purpose.
 - `vram-pattern` obtains `regions` (1..16) separate direct-memory allocations
   of `size_mib` each, dispatches one at a time round-robin, and reports
   `regions=<obtained>/<requested> coverage_mib=`. It deliberately does **not**
@@ -103,11 +105,53 @@ What this reaches is exactly the memory the operating system hands to the
 process, at the sizes and count the allocator permits. What it cannot reach:
 physical addresses, firmware and kernel memory, the pages holding GPU page
 tables and descriptors, a title's own resource heap, or the whole 16 GiB. The
-multi-segment and multi-region profiles widen the window — up to 50 % of RAM
-in the 1-hour full profile and up to 1 GiB of payload-allocated direct memory at
-the configured maxima — but they do not turn a clean run into a whole-memory
-verdict. `docs/09-findings.md`
+multi-segment and multi-region profiles widen the window — the full RAM profile
+asks for 50 % of RAM but the measured direct-memory ceiling was three of four
+2 GiB segments (37.5 %), and the VRAM profile asks for 1 GiB of
+payload-allocated direct memory — but they do not turn a clean run into a
+whole-memory verdict. `docs/09-findings.md`
 quotes the coverage next to every result for that reason.
+
+### Allocator selection (issue #58)
+
+Three different pools exist and a result is only attributable if the run names
+the one it used:
+
+| payload / key | allocator | why |
+|---|---|---|
+| `ram-soak` `pool=direct` (default) | `malloc`, which the SDK backs with the process heap | the original CPU-side path; one `segment_mib` region per `segments` entry, with optional offset rotation |
+| `ram-soak` `pool=flexible` | `sceKernelMapFlexibleMemory` | the pool the kernel reports for a title's flexible-memory budget; chunked so the run can stop at a real refusal instead of asking for one impossible size |
+| `vram-pattern` `alloc=direct` (default) | `sceKernelAllocateDirectMemory(0, total, ...)` | GPU-visible direct memory through the explicit search-range call |
+| `vram-pattern` `alloc=main` | `sceKernelAllocateMainDirectMemory` | the convenience form of the same request; kept as a separate symbol so a 48/64 MiB run can say which entry point was refused |
+| `mem-probe` | none (one temporary 256 MiB flexible map) | reports the budget before a big run, without testing a pattern |
+
+The flexible path is deliberately bounded three ways: at most `segments`
+(1..8) chunks, each `chunk_mib` (16..1024 MiB), and no attempt after the run's
+`seconds` deadline. It stops on the first refused chunk and reports the chunks
+that did map; it never retries a smaller chunk silently. Every mapped chunk is
+released with `sceKernelReleaseFlexibleMemory` on every exit path, including a
+failed shuffle allocation, and the log carries a per-chunk `release=` code plus
+a `release=pool=flexible mapped=... released=...` tally. Direct regions are
+freed with `free()`.
+
+The SDK stubs export the symbols but contain no prototypes. The flexible
+functions called here use the public PS4/PS5 libkernel ABI (cross-checked
+against shadPS4's `memory.h` and AnyPS5's flexible-memory tests):
+`int sceKernelMapFlexibleMemory(void **, size_t, int, int)` and
+`int sceKernelReleaseFlexibleMemory(void *, size_t)`, with the size queries
+taking `size_t *`. `sceKernelMapNamedFlexibleMemory`,
+`sceKernelAllocateDirectMemory2` and `sceKernelAllocateDirectMemoryForApp` are
+exported but not called in this change; their exact signatures remain
+**unresolved** rather than guessed. `vram-pattern`'s `alloc=main` path uses
+`sceKernelAllocateMainDirectMemory`, which was already declared in
+`common/gpu-lifecycle.h` and used by the payload.
+
+Measured ceiling (2026-12-07, firmware 13.60, before the flexible run):
+`sceKernelAllocateDirectMemory` tops out at 4 GiB per allocation (8 GiB returns
+`obtained_mib=0`) and four 2 GiB requests yield three (6 GiB, 37.5 % of 16 GB).
+GPU-visible allocations refuse above 32–64 MiB (`0x80020023`). These are
+allocator limits, not a package-wide memory verdict; the flexible pool is the
+untested route around the direct-memory wall.
 
 ### Bounded by default
 

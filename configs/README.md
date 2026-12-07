@@ -86,18 +86,42 @@ marker, so the next run refuses until the console is power-cycled.
 
 Uploaded as `/data/ps5-hw-probe/ram-soak.conf`.
 
-| profile | duration | size | segments | mode | tick |
-|---|---|---|---|---|---|
-| `ram-soak-1h.conf` | 1 hour (3600 s) | 2048 MiB | 1 | `all` | 60 s |
-| `ram-soak-8h.conf` | 8 hours (28800 s) | 2048 MiB | 1 | `all` | 60 s |
-| `ram-soak-1h-full.conf` | 1 hour (3600 s) | 2048 MiB | 4 | `all` | 60 s |
+| profile | duration | pool | size | segments/chunks | mode | tick |
+|---|---|---|---|---|---|---|
+| `ram-soak-1h.conf` | 1 hour (3600 s) | direct | 2048 MiB | 1 | `all` | 60 s |
+| `ram-soak-8h.conf` | 8 hours (28800 s) | direct | 2048 MiB | 1 | `all` | 60 s |
+| `ram-soak-1h-full.conf` | 1 hour (3600 s) | direct | 2048 MiB | 4 | `all` | 60 s |
+| `ram-soak-1h-flexible.conf` | 1 hour (3600 s) | flexible | 256 MiB chunks | 8 | `all` | 60 s |
 
-`segment_mib` is the size of one region (clamped 1..4096) and `segments` is how
-many separate allocations the run attempts (clamped 1..8). The old `size_mib`
-key is still accepted as an alias for `segment_mib`, so a pre-#56 profile keeps
-working. A segment that cannot be allocated does not abort the run: the payload
-keeps the segments that succeeded, records the failed segment's
-`alloc=0x... obtained_mib=0`, and the summary reports the coverage it reached.
+`segment_mib` is the size of one direct region (clamped 1..4096) and
+`segments` is how many separate allocations the run attempts (clamped 1..8).
+The old `size_mib` key is still accepted as an alias for `segment_mib`, so a
+pre-#56 profile keeps working. A segment that cannot be allocated does not
+abort the run: the payload keeps the segments that succeeded, records the
+failed segment's `alloc=0x... obtained_mib=0`, and the summary reports the
+coverage it reached.
+
+### Flexible-memory pool (issue #58)
+
+`pool=direct|flexible` selects the allocator (default `direct`). With
+`pool=flexible`, `chunk_mib` (default 256, clamp 16..1024) is the size of each
+`sceKernelMapFlexibleMemory` mapping and `segments` is the maximum number of
+chunks attempted, clamped 1..8. Allocation stops at the first refused chunk or
+when `seconds` has elapsed; the chunks that mapped still run the normal pattern
+modes and every one is released with `sceKernelReleaseFlexibleMemory` on exit.
+The log records `chunk=<n> alloc=0x... obtained_mib=...` per attempt and a
+`release=pool=flexible mapped=... released=...` summary. The two pools are never
+mixed in one run.
+
+Run `payloads/mem-probe` first on the same boot: it reports the configured and
+available flexible sizes plus the result of a 256 MiB map/release. If available
+is below `chunk_mib`, lower it before the soak. `ram-soak-1h-flexible.conf`
+asks for 8 x 256 MiB (2048 MiB, 12.5% of 16 GiB) and reports the smaller figure
+it actually reaches when the allocator stops early.
+
+The VRAM profiles also accept `alloc=direct|main` (default `direct`) for the
+pattern regions: `main` uses `sceKernelAllocateMainDirectMemory` and records
+`wall_mib=32-64 result=beaten|refused` for a request above 32 MiB.
 
 `ram-soak-1h-full.conf` is the #56 profile: four 2048 MiB segments, 8192 MiB
 (50.0%) if all four are obtained. The operating system may refuse some of
@@ -200,6 +224,10 @@ thrashing memory), not a failure — the verdict is decided by mismatches alone.
 ```bash
 # CPU-side: upload the config, run the payload and capture the log
 tools/burn-in.sh configs/ram-soak-8h.conf --host 192.168.8.170
+
+# flexible-memory pool: probe its budget first, then the 1-hour profile
+tools/run.sh payloads/mem-probe/mem-probe.elf --host 192.168.8.170 --out transcripts || true
+tools/burn-in.sh configs/ram-soak-1h-flexible.conf --host 192.168.8.170
 
 # or run a shorter variant without editing the file
 tools/burn-in.sh configs/ram-soak-1h.conf --seconds 1800

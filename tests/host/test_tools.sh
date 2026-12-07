@@ -624,6 +624,25 @@ case "$dry_burn_append" in
     *) fail "burn-in.sh --dry-run lost log_mode=append" ;;
 esac
 
+# Issue #58: the flexible pool and chunk size must survive --dry-run (and
+# therefore the config uploaded before a real run).
+printf 'pool=flexible\nchunk_mib=256\nsegments=8\nseconds=60\nmode=all\ntick_s=60\nlog_mode=truncate\n' \
+    > "$tmp/flexible.conf"
+set +e
+dry_flexible="$(bash "$BURN_IN" "$tmp/flexible.conf" --dry-run 2>&1)"
+rc=$?
+set -e
+case "$rc" in
+    0) : ;;
+    *) fail "burn-in.sh --dry-run (flexible) exited $rc (want 0)" ;;
+esac
+for want in pool=flexible chunk_mib=256 segments=8; do
+    case "$dry_flexible" in
+        *"$want"*) : ;;
+        *) fail "burn-in.sh --dry-run lost $want" ;;
+    esac
+done
+
 set +e
 dry_vram="$(bash "$VRAM_BURN_IN" "$tmp/vram-mode.conf" --dry-run 2>&1)"
 rc=$?

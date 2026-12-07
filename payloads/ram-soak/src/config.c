@@ -61,6 +61,19 @@ static int parse_unsigned(const char *s, const char *end, unsigned long long *ou
     return 0;
 }
 
+static int parse_pool(const char *s, const char *end, soak_pool *out)
+{
+    if (key_matches(s, end, "direct")) {
+        *out = SOAK_POOL_DIRECT;
+        return 0;
+    }
+    if (key_matches(s, end, "flexible")) {
+        *out = SOAK_POOL_FLEXIBLE;
+        return 0;
+    }
+    return -1;
+}
+
 static int parse_mode(const char *s, const char *end, soak_mode *out)
 {
     if (key_matches(s, end, "sequential")) {
@@ -117,6 +130,17 @@ static size_t clamp_segment_mib(unsigned long long v)
     return (size_t)v;
 }
 
+static size_t clamp_chunk_mib(unsigned long long v)
+{
+    if (v < SOAK_CONFIG_CHUNK_MIB_MIN) {
+        return SOAK_CONFIG_CHUNK_MIB_MIN;
+    }
+    if (v > SOAK_CONFIG_CHUNK_MIB_MAX) {
+        return SOAK_CONFIG_CHUNK_MIB_MAX;
+    }
+    return (size_t)v;
+}
+
 static size_t clamp_offset_step_mib(unsigned long long v)
 {
     if (v > SOAK_CONFIG_OFFSET_STEP_MIB_MAX) {
@@ -157,6 +181,8 @@ static unsigned clamp_tick_s(unsigned long long v)
 
 void soak_config_init(soak_config *cfg)
 {
+    cfg->pool = SOAK_CONFIG_DEFAULT_POOL;
+    cfg->chunk_mib = SOAK_CONFIG_DEFAULT_CHUNK_MIB;
     cfg->segments = SOAK_CONFIG_DEFAULT_SEGMENTS;
     cfg->segment_mib = SOAK_CONFIG_DEFAULT_SEGMENT_MIB;
     cfg->offset_step_mib = SOAK_CONFIG_DEFAULT_OFFSET_STEP_MIB;
@@ -178,6 +204,7 @@ int soak_config_parse_line(soak_config *cfg, const char *line, size_t len)
     const char *val_end;
     unsigned long long v;
     soak_mode m;
+    soak_pool pl;
 
     if (p == end || *p == '#' || *p == ';') {
         return 0; /* blank or comment */
@@ -192,6 +219,20 @@ int soak_config_parse_line(soak_config *cfg, const char *line, size_t len)
     val = trim_left(eq + 1, end);
     val_end = trim_right(val, end);
 
+    if (key_matches(p, key_end, "pool")) {
+        if (parse_pool(val, val_end, &pl) != 0) {
+            return -1;
+        }
+        cfg->pool = pl;
+        return 0;
+    }
+    if (key_matches(p, key_end, "chunk_mib")) {
+        if (parse_unsigned(val, val_end, &v) != 0) {
+            return -1;
+        }
+        cfg->chunk_mib = clamp_chunk_mib(v);
+        return 0;
+    }
     if (key_matches(p, key_end, "segments")) {
         if (parse_unsigned(val, val_end, &v) != 0) {
             return -1;

@@ -59,6 +59,8 @@ HOST=192.168.8.170
 FTP_PORT=2121
 POLL=60
 SIZE_OVERRIDE=
+POOL_OVERRIDE=
+CHUNK_MIB_OVERRIDE=
 SEGMENTS_OVERRIDE=
 SEGMENT_MIB_OVERRIDE=
 OFFSET_STEP_OVERRIDE=
@@ -85,6 +87,8 @@ LOG_REMOTE="/data/probe-ram-soak.log"
 
 # Defaults for keys a profile omits; these match the payload's own config
 # defaults (payloads/ram-soak/src/config.h).
+DEF_POOL=direct
+DEF_CHUNK_MIB=256
 DEF_SEGMENTS=1
 DEF_SEGMENT_MIB=2048
 DEF_OFFSET_STEP_MIB=0
@@ -102,6 +106,8 @@ usage() {
     printf '  --host H       console address (default %s)\n' "$HOST"
     printf '  --size-mib N   old spelling for --segment-mib N\n'
     printf '  --segment-mib N  override the profile segment_mib for this run\n'
+    printf '  --pool P       override direct|flexible allocation pool\n'
+    printf '  --chunk-mib N  override the flexible chunk size (16..1024)\n'
     printf '  --segments N   override the number of RAM segments (1..8)\n'
     printf '  --offset-step-mib N  rotation step between runs (0..4096)\n'
     printf '  --run-index N  rotation index; offset = index * step\n'
@@ -133,6 +139,8 @@ while [ $# -gt 0 ]; do
         --host) HOST=${2:?$PROG: --host needs a value}; shift 2 ;;
         --size-mib) SIZE_OVERRIDE=${2:?$PROG: --size-mib needs a value}; shift 2 ;;
         --segment-mib) SEGMENT_MIB_OVERRIDE=${2:?$PROG: --segment-mib needs a value}; shift 2 ;;
+        --pool) POOL_OVERRIDE=${2:?$PROG: --pool needs a value}; shift 2 ;;
+        --chunk-mib) CHUNK_MIB_OVERRIDE=${2:?$PROG: --chunk-mib needs a value}; shift 2 ;;
         --segments) SEGMENTS_OVERRIDE=${2:?$PROG: --segments needs a value}; shift 2 ;;
         --offset-step-mib) OFFSET_STEP_OVERRIDE=${2:?$PROG: --offset-step-mib needs a value}; shift 2 ;;
         --run-index) RUN_INDEX_OVERRIDE=${2:?$PROG: --run-index needs a value}; shift 2 ;;
@@ -206,10 +214,11 @@ fi
 [ -f "$PROFILE" ] || { printf '%s: no such profile: %s\n' "$PROG" "$PROFILE" >&2; exit 66; }
 [ -r "$PROFILE" ] || { printf '%s: not readable: %s\n' "$PROG" "$PROFILE" >&2; exit 66; }
 
-for flag in --size-mib --segment-mib --segments --offset-step-mib --run-index --seconds --poll; do
+for flag in --size-mib --segment-mib --chunk-mib --segments --offset-step-mib --run-index --seconds --poll; do
     case "$flag" in
         --size-mib) val=$SIZE_OVERRIDE ;;
         --segment-mib) val=$SEGMENT_MIB_OVERRIDE ;;
+        --chunk-mib) val=$CHUNK_MIB_OVERRIDE ;;
         --segments) val=$SEGMENTS_OVERRIDE ;;
         --offset-step-mib) val=$OFFSET_STEP_OVERRIDE ;;
         --run-index) val=$RUN_INDEX_OVERRIDE ;;
@@ -232,6 +241,8 @@ cfg_get() {
 }
 
 SEGMENT_MIB=${SEGMENT_MIB_OVERRIDE:-${SIZE_OVERRIDE:-$(cfg_get segment_mib "$PROFILE" "$(cfg_get size_mib "$PROFILE" "$DEF_SEGMENT_MIB")")}}
+POOL=${POOL_OVERRIDE:-$(cfg_get pool "$PROFILE" "$DEF_POOL")}
+CHUNK_MIB=${CHUNK_MIB_OVERRIDE:-$(cfg_get chunk_mib "$PROFILE" "$DEF_CHUNK_MIB")}
 SEGMENTS=${SEGMENTS_OVERRIDE:-$(cfg_get segments "$PROFILE" "$DEF_SEGMENTS")}
 OFFSET_STEP_MIB=${OFFSET_STEP_OVERRIDE:-$(cfg_get offset_step_mib "$PROFILE" "$DEF_OFFSET_STEP_MIB")}
 RUN_INDEX=${RUN_INDEX_OVERRIDE:-$(cfg_get run_index "$PROFILE" "$DEF_RUN_INDEX")}
@@ -244,6 +255,14 @@ LOG_MODE=$(cfg_get log_mode "$PROFILE" "$DEF_LOG_MODE")
 
 if ! is_uint "$SEGMENT_MIB" || [ "$SEGMENT_MIB" -eq 0 ]; then
     printf '%s: segment_mib must be a positive integer (got "%s")\n' "$PROG" "$SEGMENT_MIB" >&2
+    exit 64
+fi
+case "$POOL" in
+    direct|flexible) : ;;
+    *) printf '%s: pool must be direct or flexible (got "%s")\n' "$PROG" "$POOL" >&2; exit 64 ;;
+esac
+if ! is_uint "$CHUNK_MIB" || [ "$CHUNK_MIB" -eq 0 ]; then
+    printf '%s: chunk_mib must be a positive integer (got "%s")\n' "$PROG" "$CHUNK_MIB" >&2
     exit 64
 fi
 if ! is_uint "$SEGMENTS" || [ "$SEGMENTS" -eq 0 ]; then
@@ -266,9 +285,9 @@ fi
 # Effective config, with overrides applied. Printed by --dry-run and uploaded
 # verbatim for a real run.
 effective_config() {
-    printf 'segments=%s\nsegment_mib=%s\noffset_step_mib=%s\nrun_index=%s\nseconds=%s\nmode=%s\ntick_s=%s\nseed=%s\nlog_mode=%s\n' \
-        "$SEGMENTS" "$SEGMENT_MIB" "$OFFSET_STEP_MIB" "$RUN_INDEX" \
-        "$RUN_SECONDS" "$MODE" "$TICK_S" "$SEED" "$LOG_MODE"
+    printf 'pool=%s\nchunk_mib=%s\nsegments=%s\nsegment_mib=%s\noffset_step_mib=%s\nrun_index=%s\nseconds=%s\nmode=%s\ntick_s=%s\nseed=%s\nlog_mode=%s\n' \
+        "$POOL" "$CHUNK_MIB" "$SEGMENTS" "$SEGMENT_MIB" "$OFFSET_STEP_MIB" \
+        "$RUN_INDEX" "$RUN_SECONDS" "$MODE" "$TICK_S" "$SEED" "$LOG_MODE"
 }
 
 if [ "$DRY_RUN" -eq 1 ]; then
@@ -296,10 +315,10 @@ if [ "$status_rc" -ne 0 ]; then
 fi
 
 printf '%s: console %s ready\n' "$PROG" "$HOST"
-printf '%s: profile=%s segments=%s segment_mib=%s offset_step_mib=%s run_index=%s seconds=%s mode=%s tick_s=%s log_mode=%s poll=%ss\n' \
-    "$PROG" "$(basename "$PROFILE")" "$SEGMENTS" "$SEGMENT_MIB" \
-    "$OFFSET_STEP_MIB" "$RUN_INDEX" "$RUN_SECONDS" "$MODE" "$TICK_S" \
-    "$LOG_MODE" "$POLL"
+printf '%s: profile=%s pool=%s chunk_mib=%s segments=%s segment_mib=%s offset_step_mib=%s run_index=%s seconds=%s mode=%s tick_s=%s log_mode=%s poll=%ss\n' \
+    "$PROG" "$(basename "$PROFILE")" "$POOL" "$CHUNK_MIB" "$SEGMENTS" \
+    "$SEGMENT_MIB" "$OFFSET_STEP_MIB" "$RUN_INDEX" "$RUN_SECONDS" "$MODE" \
+    "$TICK_S" "$LOG_MODE" "$POLL"
 
 command -v curl >/dev/null 2>&1 \
     || { printf '%s: curl is required for FTP transfer\n' "$PROG" >&2; exit 66; }
