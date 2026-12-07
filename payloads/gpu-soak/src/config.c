@@ -112,6 +112,25 @@ static unsigned clamp_max_timeouts(unsigned long long v)
     return (unsigned)v;
 }
 
+static unsigned clamp_init_timeout_ms(unsigned long long v)
+{
+    if (v < GPU_SOAK_CONFIG_INIT_TIMEOUT_MS_MIN) {
+        return GPU_SOAK_CONFIG_INIT_TIMEOUT_MS_MIN;
+    }
+    if (v > GPU_SOAK_CONFIG_INIT_TIMEOUT_MS_MAX) {
+        return GPU_SOAK_CONFIG_INIT_TIMEOUT_MS_MAX;
+    }
+    return (unsigned)v;
+}
+
+/* 0 is legal (discovery only), so only the top is clamped. */
+static unsigned clamp_teardown_call(unsigned long long v)
+{
+    return v > GPU_SOAK_CONFIG_TEARDOWN_CALL_MAX
+               ? GPU_SOAK_CONFIG_TEARDOWN_CALL_MAX
+               : (unsigned)v;
+}
+
 void gpu_soak_config_init(gpu_soak_config *cfg)
 {
     cfg->seconds = GPU_SOAK_CONFIG_DEFAULT_SECONDS;
@@ -120,6 +139,8 @@ void gpu_soak_config_init(gpu_soak_config *cfg)
     cfg->fence_timeout_ms = GPU_SOAK_CONFIG_DEFAULT_FENCE_TIMEOUT_MS;
     cfg->verify_every = GPU_SOAK_CONFIG_DEFAULT_VERIFY_EVERY;
     cfg->max_timeouts = GPU_SOAK_CONFIG_DEFAULT_MAX_TIMEOUTS;
+    cfg->init_timeout_ms = GPU_SOAK_CONFIG_DEFAULT_INIT_TIMEOUT_MS;
+    cfg->teardown_call = GPU_SOAK_CONFIG_DEFAULT_TEARDOWN_CALL;
 }
 
 int gpu_soak_config_parse_line(gpu_soak_config *cfg, const char *line,
@@ -186,6 +207,20 @@ int gpu_soak_config_parse_line(gpu_soak_config *cfg, const char *line,
             return -1;
         }
         cfg->max_timeouts = clamp_max_timeouts(v);
+        return 0;
+    }
+    if (key_matches(p, key_end, "init_timeout_ms")) {
+        if (parse_unsigned(val, val_end, &v) != 0) {
+            return -1;
+        }
+        cfg->init_timeout_ms = clamp_init_timeout_ms(v);
+        return 0;
+    }
+    if (key_matches(p, key_end, "teardown_call")) {
+        if (parse_unsigned(val, val_end, &v) != 0) {
+            return -1;
+        }
+        cfg->teardown_call = clamp_teardown_call(v);
         return 0;
     }
     return 0; /* unknown key */

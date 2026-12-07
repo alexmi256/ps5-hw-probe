@@ -25,18 +25,26 @@
 #define VRAM_CONFIG_MARKERS_MAX 16384u
 #define VRAM_CONFIG_FENCE_TIMEOUT_MS_MIN 1u
 #define VRAM_CONFIG_FENCE_TIMEOUT_MS_MAX 60000u
+#define VRAM_CONFIG_INIT_TIMEOUT_MS_MIN 1u
+#define VRAM_CONFIG_INIT_TIMEOUT_MS_MAX 60000u
+#define VRAM_CONFIG_TEARDOWN_CALL_MIN 0u
+#define VRAM_CONFIG_TEARDOWN_CALL_MAX 1u
 
 /* Defaults, applied when the file is absent or a key is missing. */
 #define VRAM_CONFIG_DEFAULT_SIZE_MIB 64u
 #define VRAM_CONFIG_DEFAULT_MARKERS 2048u
 #define VRAM_CONFIG_DEFAULT_SEED 24242ull
 #define VRAM_CONFIG_DEFAULT_FENCE_TIMEOUT_MS 5000u
+#define VRAM_CONFIG_DEFAULT_INIT_TIMEOUT_MS 5000u
+#define VRAM_CONFIG_DEFAULT_TEARDOWN_CALL 0u
 
 typedef struct {
-    size_t size_mib;         /* allocation size, MiB */
+    size_t size_mib;         /* requested allocation size, MiB */
     unsigned markers;        /* number of 8-byte GPU write slots */
     uint64_t seed;           /* PRNG seed for the CPU fill and sentinels */
     unsigned fence_timeout_ms; /* fence/marker poll deadline, ms */
+    unsigned init_timeout_ms;  /* AGC init watchdog deadline, ms */
+    unsigned teardown_call;  /* 1 = actually call the AGC teardown symbols */
 } vram_config;
 
 /* Reset `cfg` to the defaults. */
@@ -53,7 +61,10 @@ void vram_config_init(vram_config *cfg);
  * size_mib is clamped to [VRAM_CONFIG_SIZE_MIB_MIN, VRAM_CONFIG_SIZE_MIB_MAX],
  * markers to [VRAM_CONFIG_MARKERS_MIN, VRAM_CONFIG_MARKERS_MAX], and
  * fence_timeout_ms to [VRAM_CONFIG_FENCE_TIMEOUT_MS_MIN,
- * VRAM_CONFIG_FENCE_TIMEOUT_MS_MAX]; the seed accepts any uint64_t.
+ * VRAM_CONFIG_FENCE_TIMEOUT_MS_MAX]; init_timeout_ms is clamped to
+ * [VRAM_CONFIG_INIT_TIMEOUT_MS_MIN, VRAM_CONFIG_INIT_TIMEOUT_MS_MAX];
+ * teardown_call is clamped to [VRAM_CONFIG_TEARDOWN_CALL_MIN,
+ * VRAM_CONFIG_TEARDOWN_CALL_MAX]; the seed accepts any uint64_t.
  */
 int vram_config_parse_line(vram_config *cfg, const char *line, size_t len);
 

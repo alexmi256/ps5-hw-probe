@@ -18,8 +18,8 @@ endif
 include $(PS5_PAYLOAD_SDK)/toolchain/prospero.mk
 
 ELF := vram-pattern.elf
-SRC := src/main.c src/config.c src/vram.c ../../common/probe.c ../../common/patterns.c
-HDR := src/config.h src/vram.h ../../common/probe.h ../../common/patterns.h
+SRC := src/main.c src/config.c src/vram.c ../../common/probe.c ../../common/patterns.c ../../common/gpu.c ../../common/gpu-lifecycle.c
+HDR := src/config.h src/vram.h ../../common/probe.h ../../common/patterns.h ../../common/gpu.h ../../common/gpu-lifecycle.h
 
 CFLAGS := -Wall -Wextra -Werror -O2
 
