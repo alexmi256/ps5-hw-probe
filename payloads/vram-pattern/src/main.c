@@ -16,7 +16,9 @@
  * two-packet pairs (low + high half), exactly as gpu-smoke does. By default one
  * marker pair is one submission, matching the proven gpu-smoke path; the batch
  * config key groups 1..32 markers into a single sceAgcDriverSubmitDcb call when
- * a run explicitly asks for it.
+ * a run explicitly asks for it. Every accepted submit is followed immediately
+ * by sceAgcSuspendPoint (issue #29): without it only the first batch executes
+ * and every later marker keeps its complement.
  *
  * The loader passes no argv, so configuration comes from
  * /data/ps5-hw-probe/vram-pattern.conf (see config.h): optional size_mib,
@@ -74,22 +76,8 @@ int sceKernelMapDirectMemory(void **address, size_t len, int prot, int flags,
 int sceKernelMunmap(void *address, size_t len);
 int sceKernelReleaseDirectMemory(int64_t offset, size_t len);
 
-/* AGC entry points, resolved at runtime with dlsym. */
-typedef int (*agc_init_fn)(void *state, uint32_t size);
-
-/*
- * 16-byte submission descriptor. Byte-compatible with the reference:
- * BrinooTk/castation tooling/probes/gpu_submit.cpp:20-21
- *   struct Submission { void *words; uint32_t count; uint8_t flag; uint8_t pad[3]; };
- */
-typedef struct {
-    void *words;    /* pointer to the command buffer, in uint32_t words */
-    uint32_t count; /* number of words */
-    uint8_t flag;
-    uint8_t pad[3];
-} agc_submission;
-
-typedef int (*agc_submit_fn)(agc_submission *desc);
+/* The 16-byte submission descriptor and the AGC entry-point types are shared
+ * with the other GPU payloads in common/gpu.h. */
 
 static uint64_t elapsed_us(const struct timespec *start,
                            const struct timespec *end)
@@ -175,8 +163,8 @@ int main(void)
     size_t rejected = 0;
     void *agc = NULL;
     void *driver = NULL;
-    agc_init_fn init = NULL;
-    agc_submit_fn submit = NULL;
+    gpu_entry_points ep;
+    const char *skip;
     uint64_t state = 0;
     int init_rc;
     int64_t surface_offset = -1;
@@ -228,7 +216,7 @@ int main(void)
                             "graphics stack previously wedged; reboot the console");
     }
 
-    /* 1. Load the AGC modules and resolve the two entry points. Load by
+    /* 1. Load the AGC modules and resolve the AGC entry points. Load by
      * basename with RTLD_LAZY, never by absolute path with RTLD_NOW (a known
      * hang; see docs/07-agc-spike.md). */
     agc = dlopen("libSceAgc.sprx", RTLD_LAZY);
@@ -253,16 +241,19 @@ int main(void)
         return probe_result(-1, "AGC modules unavailable");
     }
 
-    init = (agc_init_fn)dlsym(agc, "sceAgcInit");
-    submit = (agc_submit_fn)dlsym(driver, "sceAgcDriverSubmitDcb");
-    if (init == NULL) {
-        probe_record("dlsym=sceAgcInit result=missing");
-    }
-    if (submit == NULL) {
-        probe_record("dlsym=sceAgcDriverSubmitDcb result=missing");
-    }
-    if (init == NULL || submit == NULL) {
+    /* Resolve the AGC entry points, including sceAgcSuspendPoint. The helper
+     * records "dlsym=<name> result=ok|missing" for each. */
+    if (gpu_resolve_entry_points(agc, driver, &ep) != 0) {
         return probe_result(-1, "AGC entry points unavailable");
+    }
+
+    /* Without the suspend point only the first submission executes, so every
+     * marker after the first would still hold its complement — the test would
+     * "pass" having proven nothing about the rest of the surface. SKIP before
+     * the busy marker is written and before AGC is initialised. */
+    skip = gpu_skip_reason(&ep);
+    if (skip != NULL) {
+        return probe_result(-1, "%s", skip);
     }
 
     /* 2. Claim the GPU, then initialise AGC under a watchdog. The marker is
@@ -280,7 +271,7 @@ int main(void)
     } else {
         probe_record("watchdog=armed timeout_ms=%u", cfg.init_timeout_ms);
     }
-    init_rc = init(&state, (uint32_t)sizeof state);
+    init_rc = ep.init(&state, (uint32_t)sizeof state);
     gpu_watchdog_disarm();
     probe_record("agc_init=0x%08x", (unsigned)init_rc);
     if (init_rc != 0) {
@@ -414,9 +405,13 @@ int main(void)
     cache_flush(cmd, cmd_words * sizeof(uint32_t));
 
     /* 7. Submit the markers, one packet pair per call by default. Each call is
-     * surrounded by the phase watchdog and two records: the pending line is
-     * on disk before the call, the rc line after it returns, so a stall leaves
-     * the culprit (and the last submission that did return) in the log. */
+     * surrounded by the phase watchdog and two records per driver call: the
+     * pending line is on disk before the submit, the submit rc after it
+     * returns, then the suspend rc, so a stall leaves the culprit (and the last
+     * submission that did return) in the log. The suspend point is called
+     * immediately after every accepted submit (issue #29); without it only the
+     * first batch executes. The single submit deadline covers both calls,
+     * because the suspend point is part of the same submission step. */
     batches = (cfg.markers + cfg.batch - 1u) / cfg.batch;
     {
         struct timespec submit_t0;
@@ -427,8 +422,9 @@ int main(void)
         for (i = 0; i < batches; i++) {
             size_t first = i * cfg.batch;
             size_t n = cfg.markers - first;
-            agc_submission desc;
+            gpu_submission desc;
             int rc;
+            int suspend_rc = 0;
 
             if (n > cfg.batch) {
                 n = cfg.batch;
@@ -454,12 +450,16 @@ int main(void)
 
             probe_record("submit i=%lu batch=%lu rc=pending",
                          (unsigned long)i, (unsigned long)n);
-            rc = submit(&desc);
+            rc = gpu_submit_then_suspend(&ep, &desc, &suspend_rc);
             gpu_watchdog_disarm();
             probe_record("submit i=%lu batch=%lu rc=0x%08x",
                          (unsigned long)i, (unsigned long)n, (unsigned)rc);
             if (rc != 0) {
                 submit_errors++;
+            } else {
+                probe_record("suspend i=%lu batch=%lu rc=0x%08x",
+                             (unsigned long)i, (unsigned long)n,
+                             (unsigned)suspend_rc);
             }
             submits_done++;
 

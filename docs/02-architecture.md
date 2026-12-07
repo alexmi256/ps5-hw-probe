@@ -93,11 +93,34 @@ fence/flip ownership):
 1. initialise AGC, obtain a graphics context;
 2. allocate a colour target through AGC direct memory;
 3. submit a clear (or a minimal draw) that writes a known pattern;
-4. wait on the fence that the submission returns;
-5. read the surface back through the CPU mapping and verify with the same
+4. call `sceAgcSuspendPoint` **immediately after every accepted submit**,
+   before polling the fence;
+5. wait on the fence that the submission returns;
+6. read the surface back through the CPU mapping and verify with the same
    `common/patterns.c` code the RAM tests use.
 
-Step 4 is the actual GPU test: a ring timeout is exactly the
+Step 4 is not optional, and it is not a hint to the GPU to finish early. Without
+it only the **first** submission in a process ever executes: later
+`sceAgcDriverSubmitDcb` calls return 0 but never fence and never write. That is
+measured on firmware 13.60 with `gpu-smoke iterations=4` (iteration 0 fences in
+13 ms, iterations 1–3 time out and leave the marker untouched) and
+`vram-pattern markers=4` (`markers_ok=1`). The reference implementation calls
+the suspend point after every submit for exactly this reason
+(`BrinooTk/castation tooling/probes/gpu_repeat.cpp:145-153`), and the console's
+own crash log — `suspendPoint() is not called for 45 seconds` — is the same
+stall from the other side. It is also the trap recorded in
+`docs/06-investigation-log.md`: the missing call was briefly read as a possible
+hardware fault.
+
+So `common/gpu.c` now owns the call order, not each payload: it resolves
+`sceAgcInit`, `sceAgcDriverSubmitDcb` and `sceAgcSuspendPoint` once
+(`dlsym=<name> result=ok|missing`), and `gpu_submit_round()` performs submit,
+suspend, fence in that order. A missing `sceAgcSuspendPoint` is
+`RESULT: SKIP sceAgcSuspendPoint unavailable` before AGC is initialised —
+a run that only its first submission could execute says so instead of reporting
+a misleading partial pass.
+
+Step 5 is the actual GPU test: a ring timeout is exactly the
 `GPU_FAULT_SUSPENDPOINT_TIMEOUT` the console already produces, so a submission
 that never fences is the same failure the games hit, reproduced under control.
 
@@ -135,7 +158,10 @@ Three pieces implement that contract (`common/gpu.c`, `common/gpu-lifecycle.c`):
    precisely the wedge that must not hang the loader. Before `sceAgcInit` the
    payload arms a timer (`init_timeout_ms`, default 5000); `vram-pattern`
    re-arms the same timer around every `sceAgcDriverSubmitDcb` call with the
-   phase name `submit`. If a call has not returned before its deadline, a
+   phase name `submit`. The suspend point is called immediately after the
+   submit inside that same phase, so one deadline covers both: they are one
+   submission step, and a suspend point that blocks is as much a stall as a
+   submit that does not return. If a call has not returned before its deadline, a
    `SIGALRM` handler writes `RESULT: SKIP <phase> stalled` through
    `common/probe.c` and terminates with `_exit(3)` — the one place `_exit` is
    allowed, because `main` is wedged and cannot return. The same path therefore

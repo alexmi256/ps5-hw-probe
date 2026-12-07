@@ -237,6 +237,31 @@ those three yet, which is precisely what this repository exists to do.
     Consequence: a capture has to be running *before* the crash and copy the
     directory within seconds. Anything that discovers dumps later is reading
     deleted entries.
+11. **"Only the first GPU submission executes" was our own missing call, not a
+    hardware fault.** We measured `gpu-smoke iterations=4` and
+    `vram-pattern markers=4`: submission 0 fenced in 13 ms and read back
+    correctly, submissions 1–3 returned `0` from `sceAgcDriverSubmitDcb` and
+    then never fenced and never wrote. `markers=1` passed. For a while that was
+    read as a possible fault in the console's command/completion path — exactly
+    the class of fault this repository exists to find — and it was not. The
+    harness submitted and polled but never called `sceAgcSuspendPoint`. The
+    reference implementation calls it after every submit, before polling the
+    marker (`BrinooTk/castation tooling/probes/gpu_repeat.cpp:145-153`, 300
+    rounds), and **without it the ring does not advance past the first
+    submission in a process**. The console's own crash log,
+    `suspendPoint() is not called for 45 seconds`, was the same stall staring
+    back at us; our harness was reproducing the games' stall by omitting the
+    games' missing call.
+
+    The rule: **submit, `sceAgcSuspendPoint`, then poll the fence — every
+    time.** `common/gpu.c` owns that order now (`gpu_submit_round()`), the three
+    GPU payloads record `submit i=<n> rc=<hex>` followed by
+    `suspend i=<n> rc=<hex>`, and a module without the symbol is
+    `RESULT: SKIP sceAgcSuspendPoint unavailable` rather than a partial result
+    that proves only one submission works. Before calling a working driver
+    "hardware", diff the call sequence against the reference; a missing call
+    that a reference makes on every iteration looks exactly like a hardware
+    limit that only appears on the second iteration.
 
 ## If you have this symptom, do this in order
 

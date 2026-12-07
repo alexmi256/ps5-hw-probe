@@ -2,10 +2,13 @@
 #define PS5_PROBE_GPU_H
 
 /*
- * Host-testable GPU-safety helpers shared by the GPU payloads (vram-pattern,
- * gpu-soak). Two concerns live here, both pinned by tests/host without a
+ * Host-testable GPU helpers shared by the GPU payloads (gpu-smoke, gpu-soak,
+ * vram-pattern). Three concerns live here, all pinned by tests/host without a
  * console:
  *
+ *   - the AGC entry points: resolving sceAgcInit, sceAgcDriverSubmitDcb and
+ *     sceAgcSuspendPoint by name, and the one submission round — submit, then
+ *     suspend, then fence — that every payload must follow;
  *   - the allocation ladder: the descending sequence of sizes a payload tries
  *     when sceKernelAllocateMainDirectMemory refuses the requested size;
  *   - the busy marker: a flat file a payload writes before its first AGC call
@@ -13,11 +16,108 @@
  *     signal for the next run to refuse on.
  *
  * Deliberately free of any console header so tests/host compiles this file
- * with the host compiler; it uses only the C library. The platform-specific
- * pieces (the init watchdog and the AGC teardown) live in gpu-lifecycle.{h,c}.
+ * with the host compiler; it uses only the C library, dlsym and the shared
+ * probe logger. The platform-specific pieces (the init watchdog and the AGC
+ * teardown) live in gpu-lifecycle.{h,c}.
  */
 
 #include <stddef.h>
+#include <stdint.h>
+
+/* ---- AGC entry points and one submission round ------------------------- */
+
+/*
+ * 16-byte submission descriptor, byte-compatible with the reference:
+ * BrinooTk/castation tooling/probes/gpu_submit.cpp:20-21 and gpu_repeat.cpp
+ *   struct Submission { void *words; uint32_t count; uint8_t flag; uint8_t pad[3]; };
+ */
+typedef struct {
+    void *words;    /* pointer to the command buffer, in uint32_t words */
+    uint32_t count; /* number of words */
+    uint8_t flag;
+    uint8_t pad[3];
+} gpu_submission;
+
+typedef int (*gpu_init_fn)(void *state, uint32_t size);
+typedef int (*gpu_submit_fn)(gpu_submission *desc);
+typedef int (*gpu_suspend_fn)(void); /* sceAgcSuspendPoint */
+
+/*
+ * The AGC entry points a GPU payload needs. Resolve them once, after dlopen
+ * and before sceAgcInit, with gpu_resolve_entry_points().
+ */
+typedef struct {
+    gpu_init_fn init;
+    gpu_submit_fn submit;
+    gpu_suspend_fn suspend; /* NULL when the module has no suspend point */
+} gpu_entry_points;
+
+/*
+ * Resolve sceAgcInit (from `agc`), sceAgcDriverSubmitDcb (from `driver`) and
+ * sceAgcSuspendPoint (from `agc`) by name, recording
+ * "dlsym=<name> result=ok|missing" for each. Never calls any of them.
+ *
+ * Returns 0 when init and submit resolved. A missing suspend point is not a
+ * hard error here — a single submission still executes — but a run of more
+ * than one cannot: the caller must consult gpu_skip_reason() and report SKIP.
+ * Returns -1 when init or submit is missing (a genuine FAIL).
+ */
+int gpu_resolve_entry_points(void *agc, void *driver, gpu_entry_points *out);
+
+/*
+ * The exact reason a GPU payload must print as
+ * "RESULT: SKIP sceAgcSuspendPoint unavailable" when the symbol did not
+ * resolve, or NULL when the entry points are complete. Without the suspend
+ * point only the first submission in a process executes, so the rest of any
+ * repeated test is meaningless.
+ */
+const char *gpu_skip_reason(const gpu_entry_points *ep);
+
+/*
+ * Submit `desc` and, if the submit was accepted, call sceAgcSuspendPoint
+ * immediately afterwards — before any fence poll. This is the order the
+ * reference implementation uses (gpu_repeat.cpp:145-153) and the reason more
+ * than one submission executes at all. A non-zero suspend rc is recorded by
+ * the caller but is not fatal: work may still be in flight, so the fence (not
+ * the suspend rc) decides completion.
+ *
+ * Returns the submit rc, 0 on success. *suspend_rc receives the suspend point's
+ * rc (0 when the submit failed and the suspend point was not called). When the
+ * entry points are incomplete (no submit or no suspend) nothing is called and
+ * -1 is returned; gpu_skip_reason() says why.
+ */
+int gpu_submit_then_suspend(const gpu_entry_points *ep, gpu_submission *desc,
+                            int *suspend_rc);
+
+/* Completion check for one submission round: non-zero when the fence landed. */
+typedef int (*gpu_fence_fn)(void *ctx);
+
+typedef enum {
+    GPU_ROUND_FENCED = 0,  /* submit, suspend and the fence all ran */
+    GPU_ROUND_SUBMIT_ERROR, /* submit refused; suspend and fence were not called */
+    GPU_ROUND_NO_SUSPEND,   /* no suspend point: nothing was called at all */
+    GPU_ROUND_TIMEOUT       /* submit and suspend ran; the fence did not land */
+} gpu_round_status;
+
+/*
+ * One full submission round in the required order: submit, suspend, fence.
+ *
+ * `fence` may be NULL when the caller fences on a later submission instead
+ * (vram-pattern polls the last marker once, after every batch); the round is
+ * then GPU_ROUND_FENCED once the suspend point returns. `submit_rc` and
+ * `suspend_rc` may be NULL; otherwise they receive the two call results, with
+ * `submit_rc` 0 and `suspend_rc` 0 when the round was refused for a missing
+ * suspend point (nothing was called).
+ *
+ * This is the whole contract the host test pins: submit comes first, suspend
+ * immediately after it, and the fence only after the suspend point returned.
+ */
+gpu_round_status gpu_submit_round(const gpu_entry_points *ep,
+                                  gpu_submission *desc,
+                                  gpu_fence_fn fence, void *fence_ctx,
+                                  int *submit_rc, int *suspend_rc);
+
+/* ---- allocation ladder and busy marker -------------------------------- */
 
 /* The ladder never descends below 4 MiB. */
 #define GPU_LADDER_MIN_MIB 4u

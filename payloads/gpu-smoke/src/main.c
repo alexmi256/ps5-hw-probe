@@ -3,11 +3,15 @@
  *
  * Proves that a payload can drive the GPU command processor: dlopen the AGC
  * modules, initialise a context, allocate GPU-visible direct memory, submit a
- * TYPE3 WRITE_DATA command that writes a known 64-bit value, and read that
- * value back through the CPU mapping. A submission that never completes is the
- * same ring timeout the console already produces in games, so the fence wait
- * has a hard deadline and the payload always returns (see
- * docs/02-architecture.md, "GPU path").
+ * TYPE3 WRITE_DATA command that writes a known 64-bit value, call
+ * sceAgcSuspendPoint so the ring advances, and read that value back through the
+ * CPU mapping. A submission that never completes is the same ring timeout the
+ * console already produces in games, so the fence wait has a hard deadline and
+ * the payload always returns (see docs/02-architecture.md, "GPU path").
+ *
+ * Every submission is followed by the suspend point before the fence poll
+ * (issue #29): without it only the first submission in a process executes.
+ * The call order is owned by common/gpu.c, and a missing symbol is a SKIP.
  *
  * The loader passes no argv, so configuration comes from
  * /data/ps5-hw-probe/gpu-smoke.conf (see config.h): optional fence_timeout_ms,
@@ -29,6 +33,7 @@
 #include <string.h>
 #include <time.h>
 
+#include "../../../common/gpu.h"
 #include "../../../common/probe.h"
 #include "config.h"
 
@@ -51,22 +56,8 @@ int sceKernelMapDirectMemory(void **address, size_t len, int prot, int flags,
 int sceKernelMunmap(void *address, size_t len);
 int sceKernelReleaseDirectMemory(int64_t offset, size_t len);
 
-/* AGC entry points, resolved at runtime with dlsym. */
-typedef int (*agc_init_fn)(void *state, uint32_t size);
-
-/*
- * 16-byte submission descriptor. Byte-compatible with the reference:
- * BrinooTk/castation tooling/probes/gpu_submit.cpp:20-21
- *   struct Submission { void *words; uint32_t count; uint8_t flag; uint8_t pad[3]; };
- */
-typedef struct {
-    void *words;    /* pointer to the command buffer, in uint32_t words */
-    uint32_t count; /* number of words */
-    uint8_t flag;
-    uint8_t pad[3];
-} agc_submission;
-
-typedef int (*agc_submit_fn)(agc_submission *desc);
+/* The 16-byte submission descriptor and the AGC entry-point types are shared
+ * with the other GPU payloads in common/gpu.h. */
 
 /* The value the GPU writes: a deterministic, well-mixed function of the seed
  * and the iteration index, so a run is replayable from its own log and a fresh
@@ -150,14 +141,29 @@ static int wait_for_value(volatile uint64_t *marker, uint64_t value,
     }
 }
 
+/* The completion check for one round: the marker reaches the value. */
+typedef struct {
+    volatile uint64_t *marker;
+    uint64_t value;
+    unsigned timeout_ms;
+    uint64_t *elapsed_us; /* set by wait_for_value */
+} fence_ctx;
+
+static int fence_marker(void *opaque)
+{
+    fence_ctx *f = opaque;
+
+    return wait_for_value(f->marker, f->value, f->timeout_ms, f->elapsed_us);
+}
+
 int main(void)
 {
     gpu_config cfg;
     size_t rejected = 0;
     void *agc = NULL;
     void *driver = NULL;
-    agc_init_fn init = NULL;
-    agc_submit_fn submit = NULL;
+    gpu_entry_points ep;
+    const char *skip;
     uint64_t state = 0;
     int init_rc;
     int64_t offset = -1;
@@ -182,7 +188,7 @@ int main(void)
                  cfg.fence_timeout_ms, cfg.iterations,
                  (unsigned long)cfg.value_seed, (unsigned long)rejected);
 
-    /* 1. Load the AGC modules and resolve the two entry points. Load by
+    /* 1. Load the AGC modules and resolve the AGC entry points. Load by
      * basename with RTLD_LAZY, never by absolute path with RTLD_NOW (a known
      * hang; see docs/07-agc-spike.md). */
     agc = dlopen("libSceAgc.sprx", RTLD_LAZY);
@@ -207,20 +213,21 @@ int main(void)
         return probe_result(-1, "AGC modules unavailable");
     }
 
-    init = (agc_init_fn)dlsym(agc, "sceAgcInit");
-    submit = (agc_submit_fn)dlsym(driver, "sceAgcDriverSubmitDcb");
-    if (init == NULL) {
-        probe_record("dlsym=sceAgcInit result=missing");
-    }
-    if (submit == NULL) {
-        probe_record("dlsym=sceAgcDriverSubmitDcb result=missing");
-    }
-    if (init == NULL || submit == NULL) {
+    /* Resolve the AGC entry points, including sceAgcSuspendPoint. The helper
+     * records "dlsym=<name> result=ok|missing" for each. */
+    if (gpu_resolve_entry_points(agc, driver, &ep) != 0) {
         return probe_result(-1, "AGC entry points unavailable");
     }
 
+    /* Without the suspend point only the first submission executes, so the
+     * remaining iterations cannot run. SKIP before AGC is even initialised. */
+    skip = gpu_skip_reason(&ep);
+    if (skip != NULL) {
+        return probe_result(-1, "%s", skip);
+    }
+
     /* 2. Initialise AGC. Non-zero is a FAIL; the code is the record above. */
-    init_rc = init(&state, (uint32_t)sizeof state);
+    init_rc = ep.init(&state, (uint32_t)sizeof state);
     probe_record("agc_init=0x%08x", (unsigned)init_rc);
     if (init_rc != 0) {
         return probe_result(1, NULL);
@@ -254,16 +261,20 @@ int main(void)
     words = (uint32_t *)memory;
     marker = (volatile uint64_t *)((unsigned char *)memory + MARKER_OFFSET);
 
-    /* 4 + 5. For each iteration: build a WRITE_DATA packet, submit it, wait on
-     * the marker with a bounded deadline, and verify the readback. */
+    /* 4 + 5. For each iteration: build a WRITE_DATA packet, submit it, call
+     * the suspend point, then wait on the marker with a bounded deadline and
+     * verify the readback. The suspend point is what lets the ring advance for
+     * the second and later submissions (issue #29). */
     for (iter = 0; iter < cfg.iterations; iter++) {
         const uint64_t value = marker_value(cfg.value_seed, iter);
         const uintptr_t lo_addr = (uintptr_t)marker;
         const uintptr_t hi_addr = lo_addr + 4u;
         uint64_t elapsed = 0;
         uint64_t got;
-        int submit_rc;
-        int fence_ok;
+        int submit_rc = 0;
+        int suspend_rc = 0;
+        gpu_round_status status;
+        fence_ctx fence;
 
         /* Reset the marker to the bitwise complement of the target value so a
          * no-op GPU can never be mistaken for a completed write. */
@@ -291,29 +302,33 @@ int main(void)
         cache_flush(memory, GPU_BYTES);
 
         {
-            agc_submission desc;
+            gpu_submission desc;
+
             desc.words = words;
             desc.count = 12;
             desc.flag = 0;
             desc.pad[0] = 0;
             desc.pad[1] = 0;
             desc.pad[2] = 0;
-            submit_rc = submit(&desc);
+
+            fence.marker = marker;
+            fence.value = value;
+            fence.timeout_ms = cfg.fence_timeout_ms;
+            fence.elapsed_us = &elapsed;
+
+            status = gpu_submit_round(&ep, &desc, fence_marker, &fence,
+                                      &submit_rc, &suspend_rc);
         }
 
-        if (submit_rc != 0) {
+        probe_record("submit i=%u rc=0x%08x value=0x%llx", iter,
+                     (unsigned)submit_rc, (unsigned long long)value);
+        if (submit_rc != 0 || status == GPU_ROUND_NO_SUSPEND) {
             errors++;
-            probe_record("iter=%u submit=error code=0x%08x value=0x%llx",
-                         iter, (unsigned)submit_rc,
-                         (unsigned long long)value);
-            continue;
+            continue; /* no suspend point was called, so no record for it */
         }
-        probe_record("iter=%u submit=ok value=0x%llx", iter,
-                     (unsigned long long)value);
+        probe_record("suspend i=%u rc=0x%08x", iter, (unsigned)suspend_rc);
 
-        fence_ok = wait_for_value(marker, value, cfg.fence_timeout_ms,
-                                  &elapsed);
-        if (!fence_ok) {
+        if (status == GPU_ROUND_TIMEOUT) {
             errors++;
             timed_out = 1;
             got = *marker;
