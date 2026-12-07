@@ -161,6 +161,17 @@ class PureFunctionTests(unittest.TestCase):
         self.assertEqual(details[1]["va"], "0x20810000")
         self.assertEqual(details[1]["access"], "read")
 
+    def test_parse_fault_details_reads_the_parenthesised_va(self):
+        # The console writes "Protection fault addr(VA): 0x..."; the closing
+        # paren must not stop the VA from being read (capture 203712).
+        details = fr.parse_fault_details([
+            "# reason: Unmapped page access, Protection fault addr(VA): "
+            "0x000000000189c000",
+            "Raw fault info:0x00101031",
+        ])
+        self.assertEqual(details[0]["va"], "0x000000000189c000")
+        self.assertEqual(details[0]["raw"], "0x00101031")
+
     def test_parse_fault_details_merges_separate_label_lines(self):
         details = fr.parse_fault_details([
             "# fault va 0x43c900004000",
@@ -330,7 +341,8 @@ class LivePathTests(unittest.TestCase):
                 os.path.exists(out) and os.listdir(out),
                 "an unreachable exporter must not leave a bogus capture")
 
-    def test_game_running_stop_capture(self):
+    def test_game_running_stop_is_a_clean_exit(self):
+        """A title closing with no klog crash record is a run, not a fault (#68)."""
         def body(index):
             game = 1 if index < 3 else 0
             power = 110.0 if index < 3 else 88.0
@@ -349,18 +361,50 @@ class LivePathTests(unittest.TestCase):
                 "--unreachable-grace", "0.2", "--no-klog")
             self.assertEqual(result.returncode, 0, result.stderr)
             capture = only_capture(tmp)
-            for name in ("timeline.jsonl", "klog.log", "report.txt"):
-                self.assertTrue(os.path.isfile(os.path.join(capture, name)))
+            with open(os.path.join(capture, "report.txt"),
+                      encoding="utf-8") as handle:
+                report = handle.read()
+            # No fault is claimed, and the run is only ended by the deadline.
+            self.assertNotIn("kind=game_running_stop", report)
+            self.assertIn("observed=no", report)
+            self.assertIn("reason=run deadline reached", report)
+            self.assertTrue(last_nonempty_line(report).startswith(
+                "fault=none"), last_nonempty_line(report))
+            # The exit is recorded, with the run's own figures.
+            with open(os.path.join(capture, "timeline.jsonl"),
+                      encoding="utf-8") as handle:
+                timeline = handle.read()
+            self.assertIn('"event":"title_exit"', timeline)
+            self.assertIn('"power_mean"', timeline)
+            self.assertIn("still recording", result.stderr)
+
+    def test_exit_on_title_exit_flag_keeps_the_old_stop(self):
+        """--exit-on-title-exit restores the pre-#68 one-shot behaviour."""
+        def body(index):
+            game = 1 if index < 3 else 0
+            power = 110.0 if index < 3 else 88.0
+            return metrics_text(power=power, game=game)
+
+        server, thread = start_metrics_server(body)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run_recorder(
+                "--host", "127.0.0.1",
+                "--metrics-port", server.server_address[1],
+                "--klog-port", free_port(), "--out", tmp,
+                "--seconds", "3", "--interval", "0.05",
+                "--post-fault", "0.1", "--bracket", "2",
+                "--unreachable-grace", "0.2", "--no-klog",
+                "--exit-on-title-exit")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            capture = only_capture(tmp)
             with open(os.path.join(capture, "report.txt"),
                       encoding="utf-8") as handle:
                 report = handle.read()
             self.assertIn("kind=game_running_stop", report)
-            self.assertIn("hint=power_sag_before_fault", report)
             self.assertTrue(last_nonempty_line(report).startswith(
                 "fault=game_running_stop code=game_running_1_to_0 "))
-            self.assertIn("fault=game_running_stop", result.stdout)
-            # The report must not claim a klog fault it never saw.
-            self.assertNotIn("kind=klog_match", report)
 
     def test_console_unreachable_mid_run(self):
         def body(_index):
