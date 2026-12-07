@@ -139,12 +139,22 @@ Three pieces implement that contract (`common/gpu.c`, `common/gpu-lifecycle.c`):
    `alloc size_mib=<n> rc=<code>` for every attempt. It refuses with
    `RESULT: SKIP` only if even 4 MiB is refused.
 
-**Teardown.** After using AGC, and only once the GPU is known idle, the payload
-resolves whichever of `sceAgcShutdown`, `sceAgcDriverShutdown` and
-`sceAgcDriverClose` exist and calls them in reverse order of init, recording
-`teardown=<symbol>=<rc>` for each — or `teardown=none-available` when none of
-them exists, so a run that could not tear down is never silently reported as
-clean.
+**Teardown.** After using AGC, and only once the GPU is known idle, the
+payload resolves whichever of `sceAgcShutdown`, `sceAgcDriverShutdown` and
+`sceAgcDriverClose` exist, in reverse order of init. The SDK declares none of
+these — there are no AGC headers — so their signatures are unverified. On
+x86-64 SysV a call written as taking no arguments still passes whatever happens
+to be in `rdi`/`rsi`/`rdx`; if an entry point really expects a context pointer,
+invoking it is a wild pointer into the graphics stack. That guess costs a
+wedged console, which is exactly the failure this machinery exists to prevent.
+So **calls are off by default** (`teardown_call=0`): the payload only
+*discovers* the symbols and records `teardown=<symbol>=present` for each — or
+`teardown=none-available` when none exists, so a run that could not tear down
+is never silently reported as clean — and calls nothing. Setting
+`teardown_call=1` in `vram-pattern.conf` or `gpu-soak.conf` actually calls them
+and records `teardown=<symbol>=<rc>`; do that on a rebooted console, with the
+watchdog armed, not as part of a routine run. Because discovery touches
+nothing, a clean run clears the busy marker either way.
 
 The upshot for an operator: **run one GPU payload, read its verdict, then reboot
 before running another.** A payload that returns normally has cleared the

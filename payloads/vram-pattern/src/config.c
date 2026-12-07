@@ -105,6 +105,14 @@ static unsigned clamp_init_timeout_ms(unsigned long long v)
     return (unsigned)v;
 }
 
+/* 0 is legal (discovery only), so only the top is clamped. */
+static unsigned clamp_teardown_call(unsigned long long v)
+{
+    return v > VRAM_CONFIG_TEARDOWN_CALL_MAX
+               ? VRAM_CONFIG_TEARDOWN_CALL_MAX
+               : (unsigned)v;
+}
+
 void vram_config_init(vram_config *cfg)
 {
     cfg->size_mib = VRAM_CONFIG_DEFAULT_SIZE_MIB;
@@ -112,6 +120,7 @@ void vram_config_init(vram_config *cfg)
     cfg->seed = VRAM_CONFIG_DEFAULT_SEED;
     cfg->fence_timeout_ms = VRAM_CONFIG_DEFAULT_FENCE_TIMEOUT_MS;
     cfg->init_timeout_ms = VRAM_CONFIG_DEFAULT_INIT_TIMEOUT_MS;
+    cfg->teardown_call = VRAM_CONFIG_DEFAULT_TEARDOWN_CALL;
 }
 
 int vram_config_parse_line(vram_config *cfg, const char *line, size_t len)
@@ -170,6 +179,13 @@ int vram_config_parse_line(vram_config *cfg, const char *line, size_t len)
             return -1;
         }
         cfg->init_timeout_ms = clamp_init_timeout_ms(v);
+        return 0;
+    }
+    if (key_matches(p, key_end, "teardown_call")) {
+        if (parse_unsigned(val, val_end, &v) != 0) {
+            return -1;
+        }
+        cfg->teardown_call = clamp_teardown_call(v);
         return 0;
     }
     return 0; /* unknown key */

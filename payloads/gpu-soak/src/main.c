@@ -20,8 +20,8 @@
  *
  * The loader passes no argv, so configuration comes from
  * /data/ps5-hw-probe/gpu-soak.conf (see config.h): seconds, iterations, seed,
- * fence_timeout_ms, verify_every and max_timeouts. Defaults stand when the file
- * is absent or a key is missing.
+ * fence_timeout_ms, verify_every, max_timeouts, init_timeout_ms and
+ * teardown_call. Defaults stand when the file is absent or a key is missing.
  *
  * Non-destructive: only the direct-memory region this process allocated is
  * written. The verdict is written by common/probe.c; this file returns from
@@ -283,11 +283,11 @@ int main(void)
     }
     probe_record("config=seconds=%u iterations=%lu seed=%lu "
                  "fence_timeout_ms=%u verify_every=%u max_timeouts=%u "
-                 "init_timeout_ms=%u rejected=%lu",
+                 "init_timeout_ms=%u teardown_call=%u rejected=%lu",
                  cfg.seconds, (unsigned long)cfg.iterations,
                  (unsigned long)cfg.seed, cfg.fence_timeout_ms,
                  cfg.verify_every, cfg.max_timeouts, cfg.init_timeout_ms,
-                 (unsigned long)rejected);
+                 cfg.teardown_call, (unsigned long)rejected);
 
     /* Precondition: refuse if a previous run wedged and failed to clear the
      * busy marker. Checked before any AGC module is loaded. */
@@ -368,7 +368,7 @@ int main(void)
         if (gpu_alloc_ladder(GPU_MIB, GPU_ALIGNMENT, 0x0c, &alloc) != 0) {
             /* Nothing was submitted yet, so the GPU is idle: tear down and
              * clear the marker before refusing. */
-            gpu_teardown_and_clear(agc, driver);
+            gpu_teardown_and_clear(agc, driver, cfg.teardown_call);
             return probe_result(-1, "direct memory allocation refused");
         }
         offset = alloc.offset;
@@ -384,7 +384,7 @@ int main(void)
                      (unsigned long long)(uintptr_t)memory);
         if (map_rc != 0 || memory == NULL) {
             (void)sceKernelReleaseDirectMemory(offset, GPU_BYTES);
-            gpu_teardown_and_clear(agc, driver);
+            gpu_teardown_and_clear(agc, driver, cfg.teardown_call);
             return probe_result(-1, "direct memory map failed 0x%08x",
                                 (unsigned)(map_rc != 0 ? map_rc : -1));
         }
@@ -414,7 +414,7 @@ int main(void)
         /* Unreachable in practice: config clamps seconds to >= 1. */
         (void)sceKernelMunmap(memory, GPU_BYTES);
         (void)sceKernelReleaseDirectMemory(offset, GPU_BYTES);
-        gpu_teardown_and_clear(agc, driver);
+        gpu_teardown_and_clear(agc, driver, cfg.teardown_call);
         return probe_result(-1, "invalid soak bounds");
     }
 
@@ -440,7 +440,7 @@ int main(void)
     if (result.timeouts == 0) {
         (void)sceKernelMunmap(memory, GPU_BYTES);
         (void)sceKernelReleaseDirectMemory(offset, GPU_BYTES);
-        gpu_teardown_and_clear(agc, driver);
+        gpu_teardown_and_clear(agc, driver, cfg.teardown_call);
     } else {
         probe_record("gpu-busy=kept reason=fence-timeout");
     }

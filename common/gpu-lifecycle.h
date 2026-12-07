@@ -49,21 +49,34 @@ int gpu_watchdog_arm(unsigned timeout_ms);
 void gpu_watchdog_disarm(void);
 
 /*
- * Tear AGC down in reverse order of init: sceAgcShutdown (undoes sceAgcInit),
- * then sceAgcDriverShutdown, then sceAgcDriverClose. Each symbol is resolved
- * with dlsym and, when present, called and recorded as "teardown=<sym>=<rc>".
- * If none of the three exists, records "teardown=none-available" explicitly.
- * Returns the number of teardown symbols found. Only call this once the GPU is
+ * Inspect (and, when do_call is set, invoke) the AGC teardown entry points, in
+ * reverse order of init: sceAgcShutdown (undoes sceAgcInit), then
+ * sceAgcDriverShutdown, then sceAgcDriverClose.
+ *
+ * The SDK declares none of these — there are no AGC headers — so their
+ * signatures are unverified. On x86-64 SysV a call with no arguments still
+ * passes whatever happens to be in rdi/rsi/rdx; if a function really expects a
+ * context pointer, invoking it is a wild pointer into the graphics stack. That
+ * guess costs a wedged console, which is exactly what this code exists to
+ * avoid. So with do_call == 0 (the default) this only *discovers* the symbols
+ * and records "teardown=<sym>=present" for each (or
+ * "teardown=none-available" when none exist), and calls nothing. Set do_call
+ * (config teardown_call=1) to actually call them and record
+ * "teardown=<sym>=<rc>", on a rebooted console, with the watchdog armed.
+ *
+ * Returns the number of teardown symbols found. Only call once the GPU is
  * known idle (no fence timeout).
  */
-int gpu_teardown(void *agc, void *driver);
+int gpu_teardown(void *agc, void *driver, int do_call);
 
 /*
  * Convenience for any normal exit after a successful sceAgcInit where the run
- * cannot continue (allocation/map/selection failures): tears AGC down and
- * clears the busy marker, so the next run is not refused. Only call when the
- * GPU is known idle — never on a fence timeout.
+ * cannot continue (allocation/map/selection failures): runs gpu_teardown() and
+ * clears the busy marker, so the next run is not refused. The marker is cleared
+ * regardless of do_call — with discovery only the teardown touched nothing, so
+ * a clean run leaves the stack as it found it and must not force a reboot.
+ * Only call when the GPU is known idle — never on a fence timeout.
  */
-void gpu_teardown_and_clear(void *agc, void *driver);
+void gpu_teardown_and_clear(void *agc, void *driver, int do_call);
 
 #endif /* PS5_PROBE_GPU_LIFECYCLE_H */

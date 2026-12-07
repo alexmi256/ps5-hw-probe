@@ -102,37 +102,48 @@ int gpu_alloc_ladder(size_t requested_mib, size_t alignment, int memory_type,
     return -1;
 }
 
-int gpu_teardown(void *agc, void *driver)
+/*
+ * Resolve one teardown symbol and, if do_call is set, invoke it. Returns 1 when
+ * the symbol exists and 0 when it does not, so the caller can record a total of
+ * zero as "none-available". The signatures are unverified (see the header):
+ * with do_call == 0 this only proves the symbol resolves, and nothing is called.
+ */
+static int teardown_symbol(void *handle, const char *name, int do_call)
 {
     typedef int (*teardown_fn)(void);
-    teardown_fn fn;
+    teardown_fn fn = (teardown_fn)dlsym(handle, name);
+
+    if (fn == NULL) {
+        return 0;
+    }
+    if (do_call == 0) {
+        probe_record("teardown=%s=present", name);
+    } else {
+        probe_record("teardown=%s=0x%08x", name, (unsigned)fn());
+    }
+    return 1;
+}
+
+int gpu_teardown(void *agc, void *driver, int do_call)
+{
     int found = 0;
 
     /* Reverse order of init: undo sceAgcInit first, then the driver. */
-    fn = (teardown_fn)dlsym(agc, "sceAgcShutdown");
-    if (fn != NULL) {
-        probe_record("teardown=sceAgcShutdown=0x%08x", (unsigned)fn());
-        found++;
-    }
-    fn = (teardown_fn)dlsym(driver, "sceAgcDriverShutdown");
-    if (fn != NULL) {
-        probe_record("teardown=sceAgcDriverShutdown=0x%08x", (unsigned)fn());
-        found++;
-    }
-    fn = (teardown_fn)dlsym(driver, "sceAgcDriverClose");
-    if (fn != NULL) {
-        probe_record("teardown=sceAgcDriverClose=0x%08x", (unsigned)fn());
-        found++;
-    }
+    found += teardown_symbol(agc, "sceAgcShutdown", do_call);
+    found += teardown_symbol(driver, "sceAgcDriverShutdown", do_call);
+    found += teardown_symbol(driver, "sceAgcDriverClose", do_call);
+
     if (found == 0) {
         probe_record("teardown=none-available");
     }
     return found;
 }
 
-void gpu_teardown_and_clear(void *agc, void *driver)
+void gpu_teardown_and_clear(void *agc, void *driver, int do_call)
 {
-    (void)gpu_teardown(agc, driver);
+    (void)gpu_teardown(agc, driver, do_call);
+    /* Cleared even with do_call == 0: discovery touched nothing, so a clean run
+     * leaves the stack as it found it and must not force a reboot. */
     (void)gpu_marker_clear();
     probe_record("gpu-busy=cleared");
 }

@@ -59,6 +59,8 @@ static void test_config_defaults(void)
           cfg.max_timeouts);
     CHECK(cfg.init_timeout_ms == 5000u, "default init_timeout_ms %u, want 5000",
           cfg.init_timeout_ms);
+    CHECK(cfg.teardown_call == 0u, "default teardown_call %u, want 0",
+          cfg.teardown_call);
 }
 
 static void test_config_parse(void)
@@ -86,6 +88,9 @@ static void test_config_parse(void)
     CHECK(gpu_soak_config_parse_line(&cfg, "init_timeout_ms=7500",
                                      strlen("init_timeout_ms=7500")) == 0,
           "init_timeout_ms=7500 rejected");
+    CHECK(gpu_soak_config_parse_line(&cfg, "teardown_call=1",
+                                     strlen("teardown_call=1")) == 0,
+          "teardown_call=1 rejected");
 
     CHECK(cfg.seconds == 60u, "seconds %u, want 60", cfg.seconds);
     CHECK(cfg.iterations == 5000ull, "iterations %llu, want 5000",
@@ -97,6 +102,8 @@ static void test_config_parse(void)
     CHECK(cfg.max_timeouts == 5u, "max_timeouts %u, want 5", cfg.max_timeouts);
     CHECK(cfg.init_timeout_ms == 7500u, "init_timeout_ms %u, want 7500",
           cfg.init_timeout_ms);
+    CHECK(cfg.teardown_call == 1u, "teardown_call %u, want 1",
+          cfg.teardown_call);
 }
 
 static void test_config_partial(void)
@@ -111,7 +118,8 @@ static void test_config_partial(void)
     /* Everything else stays at its default. */
     CHECK(cfg.iterations == 0ull && cfg.seed == 24242ull &&
           cfg.fence_timeout_ms == 2000u && cfg.verify_every == 100u &&
-          cfg.max_timeouts == 3u && cfg.init_timeout_ms == 5000u,
+          cfg.max_timeouts == 3u && cfg.init_timeout_ms == 5000u &&
+          cfg.teardown_call == 0u,
           "a partial file changed a field it did not name");
 }
 
@@ -170,7 +178,8 @@ static void test_config_garbage_rejected(void)
     }
     CHECK(cfg.seconds == 30u && cfg.iterations == 0ull && cfg.seed == 24242ull &&
           cfg.fence_timeout_ms == 2000u && cfg.verify_every == 100u &&
-          cfg.max_timeouts == 3u && cfg.init_timeout_ms == 5000u,
+          cfg.max_timeouts == 3u && cfg.init_timeout_ms == 5000u &&
+          cfg.teardown_call == 0u,
           "garbage changed a field");
 }
 
@@ -274,6 +283,22 @@ static void test_config_clamp(void)
           "init_timeout_ms huge clamped to %u, got %u",
           GPU_SOAK_CONFIG_INIT_TIMEOUT_MS_MAX, cfg.init_timeout_ms);
 
+    gpu_soak_config_init(&cfg);
+    CHECK(gpu_soak_config_parse_line(&cfg, "teardown_call=0",
+                                     strlen("teardown_call=0")) == 0,
+          "teardown_call=0 rejected");
+    CHECK(cfg.teardown_call == GPU_SOAK_CONFIG_TEARDOWN_CALL_MIN,
+          "teardown_call=0 clamped to %u, got %u",
+          GPU_SOAK_CONFIG_TEARDOWN_CALL_MIN, cfg.teardown_call);
+
+    gpu_soak_config_init(&cfg);
+    CHECK(gpu_soak_config_parse_line(&cfg, "teardown_call=2",
+                                     strlen("teardown_call=2")) == 0,
+          "teardown_call=2 rejected");
+    CHECK(cfg.teardown_call == GPU_SOAK_CONFIG_TEARDOWN_CALL_MAX,
+          "teardown_call=2 clamped to %u, got %u",
+          GPU_SOAK_CONFIG_TEARDOWN_CALL_MAX, cfg.teardown_call);
+
     /* The seed has no range: the full uint64_t is legal, not clamped. */
     gpu_soak_config_init(&cfg);
     CHECK(gpu_soak_config_parse_line(&cfg, "seed=18446744073709551615",
@@ -293,7 +318,8 @@ static void test_config_load_missing_file(void)
     CHECK(rejected == 0u, "missing file reported %zu rejected lines", rejected);
     CHECK(cfg.seconds == 30u && cfg.iterations == 0ull && cfg.seed == 24242ull &&
           cfg.fence_timeout_ms == 2000u && cfg.verify_every == 100u &&
-          cfg.max_timeouts == 3u && cfg.init_timeout_ms == 5000u,
+          cfg.max_timeouts == 3u && cfg.init_timeout_ms == 5000u &&
+          cfg.teardown_call == 0u,
           "missing file changed a default");
 }
 
@@ -310,6 +336,7 @@ static void test_config_load_file(void)
         "verify_every=8\n"
         "max_timeouts=9\n"
         "init_timeout_ms=8000\n"
+        "teardown_call=1\n"
         "iterations=bogus\n";
     int fd = mkstemp(tmpl);
     FILE *f;
@@ -346,6 +373,8 @@ static void test_config_load_file(void)
     CHECK(cfg.max_timeouts == 9u, "max_timeouts %u, want 9", cfg.max_timeouts);
     CHECK(cfg.init_timeout_ms == 8000u, "init_timeout_ms %u, want 8000",
           cfg.init_timeout_ms);
+    CHECK(cfg.teardown_call == 1u, "teardown_call %u, want 1",
+          cfg.teardown_call);
 
     unlink(tmpl);
 }

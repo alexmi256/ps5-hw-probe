@@ -19,8 +19,8 @@
  *
  * The loader passes no argv, so configuration comes from
  * /data/ps5-hw-probe/vram-pattern.conf (see config.h): optional size_mib,
- * markers, seed and fence_timeout_ms lines. Defaults stand when the file is
- * absent or a key is missing.
+ * markers, seed, fence_timeout_ms, init_timeout_ms and teardown_call lines.
+ * Defaults stand when the file is absent or a key is missing.
  *
  * Non-destructive: only the direct-memory regions this process allocated are
  * written. The verdict is written by common/probe.c; this file returns from
@@ -206,10 +206,12 @@ int main(void)
         return probe_result(-1, "cannot read %s", CONFIG_PATH);
     }
     probe_record("config=size_mib=%lu markers=%u seed=%lu "
-                 "fence_timeout_ms=%u init_timeout_ms=%u rejected=%lu",
+                 "fence_timeout_ms=%u init_timeout_ms=%u teardown_call=%u "
+                 "rejected=%lu",
                  (unsigned long)cfg.size_mib, cfg.markers,
                  (unsigned long)cfg.seed, cfg.fence_timeout_ms,
-                 cfg.init_timeout_ms, (unsigned long)rejected);
+                 cfg.init_timeout_ms, cfg.teardown_call,
+                 (unsigned long)rejected);
 
     /* Precondition: refuse if a previous run wedged and failed to clear the
      * busy marker. Checked before any AGC module is loaded. */
@@ -290,7 +292,7 @@ int main(void)
         if (gpu_alloc_ladder(cfg.size_mib, ALIGNMENT, 0x0c, &alloc) != 0) {
             /* Nothing was submitted yet, so the GPU is idle: tear down and
              * clear the marker before refusing. */
-            gpu_teardown_and_clear(agc, driver);
+            gpu_teardown_and_clear(agc, driver, cfg.teardown_call);
             return probe_result(-1, "surface allocation refused at %u MiB",
                                 GPU_LADDER_MIN_MIB);
         }
@@ -308,7 +310,7 @@ int main(void)
                      (unsigned long long)(uintptr_t)surface);
         if (map_rc != 0 || surface == NULL) {
             (void)sceKernelReleaseDirectMemory(surface_offset, surface_bytes);
-            gpu_teardown_and_clear(agc, driver);
+            gpu_teardown_and_clear(agc, driver, cfg.teardown_call);
             return probe_result(-1, "surface map failed 0x%08x",
                                 (unsigned)(map_rc != 0 ? map_rc : -1));
         }
@@ -328,7 +330,7 @@ int main(void)
         if (alloc_rc != 0) {
             (void)sceKernelMunmap(surface, surface_bytes);
             (void)sceKernelReleaseDirectMemory(surface_offset, surface_bytes);
-            gpu_teardown_and_clear(agc, driver);
+            gpu_teardown_and_clear(agc, driver, cfg.teardown_call);
             return probe_result(-1, "command buffer allocation failed 0x%08x",
                                 (unsigned)alloc_rc);
         }
@@ -342,7 +344,7 @@ int main(void)
             (void)sceKernelMunmap(surface, surface_bytes);
             (void)sceKernelReleaseDirectMemory(surface_offset, surface_bytes);
             (void)sceKernelReleaseDirectMemory(cmd_offset, cmd_bytes);
-            gpu_teardown_and_clear(agc, driver);
+            gpu_teardown_and_clear(agc, driver, cfg.teardown_call);
             return probe_result(-1, "command buffer map failed 0x%08x",
                                 (unsigned)(map_rc != 0 ? map_rc : -1));
         }
@@ -353,14 +355,14 @@ int main(void)
     if (markers == NULL) {
         release_regions(surface, surface_bytes, surface_offset, cmd, cmd_bytes,
                         cmd_offset);
-        gpu_teardown_and_clear(agc, driver);
+        gpu_teardown_and_clear(agc, driver, cfg.teardown_call);
         return probe_result(-1, "marker array allocation failed");
     }
     if (vram_select_markers(surface_bytes, cfg.markers, markers) != 0) {
         free(markers);
         release_regions(surface, surface_bytes, surface_offset, cmd, cmd_bytes,
                         cmd_offset);
-        gpu_teardown_and_clear(agc, driver);
+        gpu_teardown_and_clear(agc, driver, cfg.teardown_call);
         return probe_result(-1, "marker selection failed");
     }
 
@@ -495,7 +497,7 @@ int main(void)
      * flight), so skip the teardown and leave the marker for the next run to
      * refuse on until the console is rebooted. */
     if (!timed_out) {
-        gpu_teardown_and_clear(agc, driver);
+        gpu_teardown_and_clear(agc, driver, cfg.teardown_call);
     } else {
         probe_record("gpu-busy=kept reason=fence-timeout");
     }
