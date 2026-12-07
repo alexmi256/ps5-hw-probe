@@ -76,6 +76,28 @@ replaces castation's fixed 2 s marker poll with a deadline from the
 configuration (`fence_timeout_ms`), adds the AGC lifecycle from issue #24, and
 verifies the whole region with this repository's own verifier.
 
+## BrinooTk/castation — `payloads/vram-frame-soak/src/burn.s`
+
+The burn kernel added for issue #50 is independently written, but it derives
+its interface and build shape from the castation-adapted `compute_fill.s`
+described above:
+
+- the user-SGPR parameter-block pointer (`s[0:1]`), the workgroup x ID in `s2`
+  via RSRC2's `TGID_X_EN`, and the one-64-thread-wave/one-word-per-thread grid;
+- the `.p2align 8` entry, the `global_store_dword`/`s_waitcnt`/`s_endpgm` tail,
+  and the `seed + index` final word that makes the CPU verifier's expectation
+  the same for both kernels;
+- the same gfx1030 build invocation (`llvm-mc-18
+  -triple=amdgcn-amd-amdhsa -mcpu=gfx1030
+  -mattr=+wavefrontsize64,-wavefrontsize32 -filetype=obj`, then
+  `llvm-objcopy-18 --dump-section .text=<bin>` and `.incbin`).
+
+The loop body itself — the dependent integer and FP chains, the LDS add, the
+strided global read and the scratch-region write — is this repository's own and
+does not appear in castation's `compute_fill.s` or `gpu_submit.cpp`. The
+extended parameter block (iterations, stride, scratch base and size) is also
+new here.
+
 ## BrinooTk/castation — VideoOut frame sequence
 
 `payloads/vram-frame-soak` adds a VideoOut frame loop around the same compute

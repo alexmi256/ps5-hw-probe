@@ -941,13 +941,99 @@ does not explain those.
 | `videout_open=0x...` | the VideoOut handle; a negative value is a SKIP, not a fallback |
 | `videout_frame=allocate=...` / `videout_frame=map=...` | the 2 x 16 MiB frame region |
 | `videout_register=0x...` | frame registration; non-zero is a SKIP |
-| `submit frame=... rc=pending` | written before the driver call; if it is the last line, this is the call that blocked |
-| `frame=... submit=... suspend=... fence_us=... flip=... mismatches=...` | one frame's call results, completion time and verify result |
+| `submit frame=... slot=... rc=pending` | written before the driver call; if it is the last line, this is the call that blocked |
+| `dispatch frame=... slot=... submit=... suspend=... fence_us=... fenced=...` | one queued dispatch and its own bounded fence |
+| `frame=... submit=... suspend=... fence_us=... flip=... mismatches=... queue=... dispatches=...` | one frame's aggregated call results, longest fence and verify result |
+| `summary ... kernel=... present=... queue_depth=...` | which kernel ran, whether VideoOut ran, and how deep the queue was |
 | `bad frame=... offset=... expected=... got=...` | the first eight failing words |
 | `tick elapsed_s=... frames=... bytes=... mismatches=... fps=...` | cumulative progress every `tick_s`, so a hang leaves a readable tail |
 | `frame_soak=frames=... bytes=... verified_bytes=... seconds=... fps=... mismatches=...` | the final totals and measured frame rate |
 | `gpu-busy=kept reason=fence-timeout` | the stack may be wedged; reboot |
 | `RESULT: ...` | the verdict |
+
+### 2.8 Power-targeted session (issue #50)
+
+**Status: new in #50; no hardware transcript yet.** This is not another memory
+test. It exists to load the console in the regime the crashing titles occupied
+(104–131 W) instead of the ~25 W every earlier payload ran at. The memory
+verifier still runs, but a clean result here is a statement about load, not new
+coverage of the address space.
+
+**What runs.** `vram-frame-soak` with `kernel=burn`: a dependent integer and FP
+loop with LDS and a strided global read/write walk per thread, repeated
+`burn_iters` times. `queue_depth=2` submits two dispatches back to back per
+frame, and `present=0` skips VideoOut entirely so the run does not spend its
+time in vblank. The whole 32 MiB region is still verified against
+`seed + index` after every frame.
+
+**Preconditions.** The exporter on port `9100` must be running before the run
+starts; the harness samples it, and starting it after a hang is too late. The
+GPU stack is one-shot per boot, so run one GPU payload, read the verdict, and
+reboot (section 1.3).
+
+**Profile.** `configs/vram-power-1h.conf` is 32 MiB, `kernel=burn`,
+`burn_iters=1000`, `present=0`, `queue_depth=2`, `seconds=3600`. It declares
+`target_watts=110`, which makes the harness print a warning before starting:
+
+```text
+vram-frame-burn-in.sh: WARNING: profile targets 110 W, above 90 W.
+vram-frame-burn-in.sh: sustained maximum load is a stress test on the owner hardware; the
+vram-frame-burn-in.sh: run is bounded by seconds/frames and aborts above 85 C (temp_cpu).
+vram-frame-burn-in.sh: stay with the console for the whole run.
+```
+
+**Run.**
+
+```bash
+tools/vram-frame-burn-in.sh configs/vram-power-1h.conf --host 192.168.8.170
+```
+
+Each poll prints the newest tick with the exporter sample appended:
+
+```text
+  tick elapsed_s=60 frames=64 bytes=4294967296 mismatches=0 fps=1 power_w=108.144 fan=0.1006 temp_cpu=34
+```
+
+If the exporter is down the same line carries `power=unknown`; the run
+continues and is not failed for it. The final summary prints
+
+```text
+vram-frame-burn-in.sh: power_peak_w=112.680 power_mean_w=104.220 samples=60
+```
+
+and the transcript copy under `captures/` gets a `power summary` line plus one
+`power ts=...` line per sample. The payload records `present=0` in its
+`config=` line and `kernel=burn` in its `shader=` and `summary` lines, so a
+transcript that says `present=1` or `kernel=fill` is not a power run.
+
+**What a peak below 90 W means.** It is a finding about the load, not a
+hardware verdict. The synthetic load did not reach the regime the crashing
+titles occupied, so a clean result from it cannot be compared with their
+failures. Check, in this order:
+
+1. `shader=kernel=burn` and `summary ... present=0 queue_depth=2` in the log.
+   A `kernel=fill` run is the old 25 W test with a new label.
+2. `fence_us` and `fps`. If `fps` is high and `fence_us` is low, the dispatches
+   are finishing quickly; raise `burn_iters`, then `queue_depth` (maximum 4).
+3. The exporter itself. `ps5_power_watts` is the console's measurement, but a
+   sample taken during a frame gap is not the sustained draw. Compare peak and
+   mean; a peak far above the mean means the sampling missed the load.
+4. Only then treat the ceiling as a property of this workload. Report the
+   measured peak and mean, and do not describe it as "the console cannot draw
+   more than N watts".
+
+**Thermal abort.** If `temp_cpu` rises above 85 °C the harness stops polling
+and writes `ABORT thermal temp_cpu=... threshold_c=85` into the transcript,
+then exits 3. The payload keeps running on the console because the host cannot
+kill it; the owner should treat the run as finished, let it stop at `seconds`,
+and reboot before the next GPU payload. A thermal abort is not a memory
+failure.
+
+**What a PASS would not prove.** It would prove that the burn workload stayed
+inside the tested allocations without a mismatch and without exceeding 85 °C.
+It would not reproduce a title's command stream, allocation layout, shaders or
+render targets, and it would not by itself explain the crash. Its value is the
+power measurement attached to a known workload.
 
 ---
 

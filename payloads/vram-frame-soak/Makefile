@@ -5,11 +5,15 @@
 #   make docker-shell
 #   make -C payloads/vram-frame-soak
 #
-# The compute shader is vram-pattern's, and is assembled at build time from
-# ../vram-pattern/src/compute_fill.s with llvm-mc-18 / llvm-objcopy-18, exactly
-# as BrinooTk/castation's tools/build-gpu-probe.sh does, then embedded with
-# .incbin. Both tools are part of the container's llvm-18 package
-# (docker/Dockerfile). `make check` is host-only and never invokes them.
+# Both shaders are hand-written gfx1030 assembly, assembled at build time with
+# llvm-mc-18 / llvm-objcopy-18 and embedded with .incbin:
+#
+#   ../vram-pattern/src/compute_fill.s  the proven fill kernel (default)
+#   src/burn.s                           the issue #50 dependent burn kernel
+#
+# The invocation is exactly BrinooTk/castation's
+# tools/build-gpu-probe.sh. Both tools are part of the container's llvm-18
+# package (docker/Dockerfile). `make check` is host-only and never invokes them.
 #
 # Links common/probe.c for the verdict, common/gpu*.c for the AGC lifecycle and
 # libSceVideoOut for the frame loop. src/config.c and src/frame.c are the
@@ -31,6 +35,9 @@ ELF := vram-frame-soak.elf
 SHADER     := ../vram-pattern/src/compute_fill.s
 SHADER_OBJ := build/compute_fill.o
 SHADER_BIN := build/compute_fill.bin
+BURN_SHADER     := src/burn.s
+BURN_SHADER_OBJ := build/burn.o
+BURN_SHADER_BIN := build/burn.bin
 SRC := src/main.c src/config.c src/frame.c ../vram-pattern/src/vram.c \
        ../../common/probe.c ../../common/patterns.c ../../common/gpu.c \
        ../../common/gpu-lifecycle.c
@@ -54,7 +61,21 @@ $(SHADER_BIN): $(SHADER_OBJ)
 	$(LLVM_OBJCOPY) --dump-section .text=$@ $<
 	@echo "shader: dumped .text -> $(SHADER_BIN) ($$(wc -c < $@) bytes)"
 
-$(ELF): $(SRC) $(HDR) $(SHADER_BIN)
+# The burn kernel is a second gfx1030 shader, assembled by the same toolchain
+# invocation. It is selected at run time by kernel=burn; if it is absent from
+# the build the payload reports `RESULT: SKIP kernel unavailable` rather than
+# falling back to fill.
+$(BURN_SHADER_OBJ): $(BURN_SHADER)
+	@mkdir -p build
+	$(LLVM_MC) -triple=amdgcn-amd-amdhsa -mcpu=gfx1030 \
+		-mattr=+wavefrontsize64,-wavefrontsize32 -filetype=obj $< -o $@
+	@echo "shader: assembled $(BURN_SHADER) -> $(BURN_SHADER_OBJ)"
+
+$(BURN_SHADER_BIN): $(BURN_SHADER_OBJ)
+	$(LLVM_OBJCOPY) --dump-section .text=$@ $<
+	@echo "shader: dumped .text -> $(BURN_SHADER_BIN) ($$(wc -c < $@) bytes)"
+
+$(ELF): $(SRC) $(HDR) $(SHADER_BIN) $(BURN_SHADER_BIN)
 	$(CC) $(CFLAGS) -o $@ $(SRC) -lSceVideoOut
 
 clean:

@@ -35,6 +35,14 @@ and one vblank wait per frame, with the whole pattern region verified every
 |---|---|---|---|---|
 | `vram-frame-soak-10m.conf` | 10 minutes (600 s) | 4 MiB | every frame | 30 s |
 | `vram-frame-soak-1h.conf` | 1 hour (3600 s) | 4 MiB | every frame | 60 s |
+| `vram-power-1h.conf` | 1 hour (3600 s) | 32 MiB | every frame | 60 s |
+
+`vram-power-1h.conf` is the issue #50 power-targeted profile: `kernel=burn`,
+`present=0` and `queue_depth=2`, so it spends its time in the dependent burn
+loop rather than in a vblank wait. It declares `target_watts=110`, which makes
+`tools/vram-frame-burn-in.sh` print the sustained-load warning before starting.
+Use it to test the load regime the crashing titles occupied, not to re-test
+memory correctness under the old light load.
 
 `size_mib` is clamped to 1..32. `frames=0` means no frame-count limit, so the
 run lasts `seconds`; `seconds=0` means no time limit, so the run lasts `frames`
@@ -135,6 +143,9 @@ tools/vram-burn-in.sh configs/vram-soak-1h.conf --host 192.168.8.170
 
 # frame-loop GPU run (VideoOut + compute)
 tools/vram-frame-burn-in.sh configs/vram-frame-soak-10m.conf --host 192.168.8.170
+
+# power-targeted run: burn kernel, no presentation, two dispatches per frame
+tools/vram-frame-burn-in.sh configs/vram-power-1h.conf --host 192.168.8.170
 
 # a ten-minute smoke run of the 4 MiB profile
 tools/vram-burn-in.sh configs/vram-soak-1h.conf --seconds 600 --poll 30
