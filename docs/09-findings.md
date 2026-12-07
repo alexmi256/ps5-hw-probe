@@ -1,0 +1,365 @@
+# Findings so far
+
+**Status: 2026-12-07.** This is the stable summary of what the payloads have
+established, what they have ruled out, and what the method cannot reach. It is
+not the chronology. The chronological record, including the wrong turns, is
+[`06-investigation-log.md`](06-investigation-log.md); the operator instructions
+are [`08-runbook.md`](08-runbook.md).
+
+Every hardware result below was recorded on firmware **13.60** on the failing
+console (`192.168.8.170`) on 2026-12-06 or 2026-12-07, unless the row says
+otherwise. The crash records in [§5](#5-what-the-crash-records-show) predate the
+payloads and are not dated in the source.
+
+## How to read the grades
+
+- **Established** — repeated, instrumented, with a transcript or log line.
+- **Indicated** — the evidence points one way, but it is a single observation or
+  an inference from one. Not strong enough to treat as a hardware verdict.
+- **Unreachable by this method** — a limit of payload testing, not a statement
+  about the hardware.
+
+## Summary
+
+| area | strongest result | grade |
+|---|---|---|
+| System RAM (CPU side) | 2 GiB rewritten and verified for one hour: 304,942,678,016 bytes, `pass=141`, `errors=0` | **established** for the allocation tested |
+| VRAM (GPU side) | 32 MiB verified clean for 10 minutes: 14,419 dispatches, 483,821,355,008 bytes, `mismatches=0` | **established** for payload-sized allocations |
+| AGC packet path | one submission with hundreds of `WRITE_DATA` packets stalled inside `sceAgcDriverSubmitDcb`; a second small packet submission returned 0 and never executed | **established** as a failure of the packet design, not a hardware verdict |
+| AGC compute path | 4/4, 8/8 and 14,419/14,419 compute dispatches completed; castation's texture triangle verified 65,536/65,536 pixels | **established** |
+| Thermal | 17 die sensors peaked at 51–53 °C with a 6–7 °C spread and fan at 100 %; cold room did not change time-to-fault | **indicated** that thermal is not the cause |
+| Crash records | `0xa0d0c005` page faults in both directions across two titles, with impossible virtual addresses | **indicated** that the fault is in address translation or the memory holding it |
+| 64 MiB VRAM allocation | `0x80020023`; the ladder fell back to 32 MiB | **unreachable by this method** beyond 32 MiB |
+
+---
+
+## 1. System RAM
+
+`ram-pattern` and `ram-soak` exercise GDDR6 through the CPU's mapping. PS5
+system RAM is GDDR6, so this is the same silicon the GPU reads, but it is not the
+GPU's view of it (`01-evidence.md:112-145`).
+
+### Established
+
+| run | parameters | result | source |
+|---|---|---|---|
+| `ram-soak` 1 h | 2048 MiB, 3600 s, `mode=all`, `tick_s=60` | `bytes=304942678016 verified=304942678016 seconds=3600 pass=141`; `errors=0`; `RESULT: PASS` | #19; `01-evidence.md:119-126` |
+| `ram-soak` 60 s | 256 MiB, 60 s, `mode=mixed` | 40.8 GB, 648 MiB/s, 0 errors | `01-evidence.md:118`; #5 |
+| `ram-pattern` run 1 | 512 MiB, 4 passes, 4 patterns, seed 24242 | 8 GiB of writes verified (512 MiB × 4 × 4), 0 mismatches | `01-evidence.md:114-117`; #4 |
+| `ram-pattern` run 2 | 2048 MiB, 2 passes, 4 patterns, seed 24242 | 16 GiB of writes verified (2048 MiB × 2 × 4), 0 mismatches | `01-evidence.md:117`; #4 |
+
+The one-hour run is the one that carries weight: the whole 2 GiB buffer was
+rewritten and re-verified through all four patterns for an hour, with the byte
+counter and the completed-pass counter both printed (`01-evidence.md:121-126`;
+#19). `pass` counts only sweeps the payload judged complete; `bytes` includes
+the work in the final, deadline-cut sweep
+(`payloads/ram-soak/src/soak.c:324-345`), so the two counters are not expected
+to be exact multiples of each other. No recorded console run has reported a
+single mismatched word on the CPU side.
+
+### Indicated
+
+- A plain cell-level or address-aliasing fault in the CPU-visible allocation is
+  not present. The four patterns are aimed at different failure modes
+  (`02-architecture.md:51-60`), and all four stayed clean.
+- This does **not** mean "the memory is fine". The crash evidence is GPU page
+  faults in both directions, and page tables are not cells. A translation table
+  the GPU reads wrongly is invisible to a CPU fill and verify
+  (`01-evidence.md:128-145`).
+
+### Unreachable by this method
+
+- Only memory the payload can allocate is tested. The recorded 2 GiB is 12.5 %
+  of a 16 GiB console (`configs/README.md:63-71`).
+- `ram-pattern` clamps `size_mib` to 2048 (`payloads/ram-pattern/src/config.h:22`).
+  `ram-soak` permits up to 8192 (`payloads/ram-soak/src/config.h:25`), but the
+  recorded run allocated 2048 MiB, and the operating system may refuse a larger
+  single allocation.
+- The tests address virtual memory. They cannot read physical addresses, the
+  memory controller's own state, or the pages that hold GPU page tables and
+  descriptors.
+
+---
+
+## 2. VRAM
+
+`vram-pattern` allocates a direct-memory region, has the GPU fill it with a
+compute shader, fences on a GPU-written completion marker, then verifies every
+32-bit word from the CPU (`02-architecture.md:86-186`). Each dispatch rotates
+the pattern seed and rewrites the CPU prefill, so an earlier round cannot satisfy
+a later one (`payloads/vram-pattern/src/main.c:26-43`, `511-548`).
+
+### Established
+
+| run | parameters | result | source |
+|---|---|---|---|
+| single dispatch | 1 MiB | `fence_us=1117 mismatches=0`; `RESULT: PASS` | #35 |
+| single dispatch | 4 MiB | `fence_us=1112 mismatches=0`; `RESULT: PASS` | #35 |
+| four dispatches | 1 MiB each, re-seeded each round | `dispatches=4 completed=4 mismatches=0 submit_errors=0 fence_timeout=0` | #35 |
+| baseline | 8 dispatches × 4 MiB | `completed=8 mismatches=0`, fence flat at **1114–1121 µs**, 32 MiB written and verified in total | #38, baseline comment |
+| size sweep | 8, 16, 32 MiB | all allocated; `mismatches=0`; fences 2229, 1119 and 2254 µs respectively | #38, size-sweep comment |
+| 64 MiB request | one dispatch | allocation `rc=0x80020023`; ladder fell back to 32 MiB; `fence_us=3270 mismatches=0` | #38, size-sweep comment |
+| 10-minute soak | 32 MiB, `verify_every=1`, every dispatch verified | `dispatches=14419 bytes=483821355008 verified_bytes=483821355008 seconds=600 throughput_mib_s=769 mismatches=0`; `RESULT: PASS` | #38, soak comment |
+
+The 32 MiB soak wrote and read back 483,821,355,008 bytes (about 484 GB) in
+14,419 sequential submissions with zero mismatches. That is the strongest
+GPU-side memory result in the repository.
+
+### Indicated
+
+- The GPU's compute path writes and reads back correctly across its own
+  direct-memory allocation, at least to 32 MiB, repeatedly and for ten minutes.
+- The 64 MiB allocation failure is an allocator/policy limit, not a VRAM or
+  submission fault. 32 MiB succeeds; 64 MiB is refused before any dispatch.
+  The ceiling this exposes is between 32 and 64 MiB (#38).
+- This is not a verdict on title-scale VRAM. A title allocates through a
+  different path and can exceed what a payload obtains (#33, 04:08Z comment);
+  the crash buffers are not the ones this test writes.
+
+### Unreachable by this method
+
+- Everything above 32 MiB of payload-allocated direct memory. The observed
+  `0x80020023` on a 64 MiB request puts title-scale allocation out of reach
+  without a different delivery path (#38).
+- The title's render-target, presentation and VideoOut path. `vram-pattern`
+  exercises a compute dispatch into its own allocation, not the buffers a game
+  presents.
+- No completed 1-hour or 8-hour `vram-pattern` run is recorded. The one-hour run
+  announced in #38 has no result in the thread, and `08-runbook.md:848-851`
+  records the long GPU soak as unrun. That is an evidence gap, not a hardware
+  finding.
+
+---
+
+## 3. AGC: packet path vs compute path
+
+AGC can be driven from a payload. That was the Q2 question in
+`00-brief.md:58-63`, and it is settled: a payload can `dlopen` the AGC modules,
+initialise AGC, and submit GPU work without a title package. The path that
+works is a compute dispatch. The path that did not work was filling memory with
+`WRITE_DATA` packets.
+
+### Established
+
+- **One AGC submission works.** On firmware 13.60, `gpu-smoke` loaded
+  `libSceAgc.sprx` and `libSceAgcDriver.sprx`, `agc_init=0x00000000`, allocated
+  and mapped 1 MiB of direct memory, submitted a `WRITE_DATA` pair, fenced in
+  **15.5 ms**, and read the value back exactly (`01-evidence.md:151-167`; #7).
+- **The compute path works, independently too.** On this console, castation's
+  `gpu-triangle.elf` ran a compute shader, verified
+  `triangle: mismatches=0/65536 GPU_TEXTURED_TRIANGLE_CONFIRMED`, and registered
+  and flipped a VideoOut frame (#33, 04:08Z comment; `07-agc-spike.md:231-235`).
+- **Repeated compute submissions work.** Four 1 MiB dispatches completed
+  (#35), eight 4 MiB dispatches completed (#38), and a ten-minute soak completed
+  14,419 dispatches (#38).
+- **`sceAgcSuspendPoint` is required after every accepted submit.** Without it,
+  only the first submission in a process executes: `gpu-smoke iterations=4`
+  fenced on iteration 0 in 13 ms, while iterations 1–3 returned 0 from
+  `sceAgcDriverSubmitDcb` and never wrote (`02-architecture.md:107-119`;
+  `06-investigation-log.md:240-264`).
+- **The packet path failed.** A `vram-pattern` run at 8 MiB with 256 markers
+  stopped inside `sceAgcDriverSubmitDcb`: the log ended at `cmd=map=0x00000000`,
+  produced no further records, and the payload stayed resident (#26). In a
+  separate `gpu-smoke iterations=2 strategy=plain` run, iteration 0 fenced and
+  read back, while iteration 1 returned `submit=ok` (0) and never executed;
+  the fence timed out at 2,000,117 µs and the readback was the CPU's complement
+  (#33, 04:08Z comment).
+- **Calling the suspend point was necessary but not sufficient for the packet
+  path.** With the call in the right place, iteration 0 still fenced and
+  iteration 1 still produced nothing (#29; #32).
+
+### Indicated
+
+- The packet path is a limitation of our probe design, not a verdict that the
+  console cannot accept packets. A single `WRITE_DATA` pair works (#7), and the
+  same console executes a compute shader and VideoOut from a payload (#33).
+- The packet path was abandoned because a `WRITE_DATA` packet writes four bytes,
+  so a real fill needed hundreds of packets in one submission, and that
+  submission did not execute (#26; #35; #37). The compute path replaced it.
+- The exact cause of the packet-path stall/drop was **not** isolated. #26 added
+  `batch=1` and a watchdog, but #27 records that `batch=1` had no console run;
+  the design was then replaced rather than diagnosed (#35).
+
+### Unreachable by this method
+
+- The driver's internal ring state, suspend-point retirement, and why a second
+  packet submission is accepted then dropped. The payloads can observe return
+  codes and fences, not the ring's internal state.
+- A title's submission pattern. The compute path proves execution, not that a
+  payload reproduces the games' command stream.
+
+---
+
+## 4. Thermal
+
+### Established
+
+- 17 die sensors (`soc0`–`soc15`, `cpu`) peaked at **51–53 °C** with a
+  **6–7 °C spread** across the die; fan duty was 1.0 for the whole run
+  (`01-evidence.md:79-85`; `06-investigation-log.md:104-117`).
+- GPU boost held about 2.1 GHz to the last pre-fault sample. Rail power
+  collapsed only *after* the fault (98 W → 30 W, 2.23 GHz → 1.80 GHz), which is
+  the title's load disappearing, not a power failure (`01-evidence.md:83-84`;
+  `06-investigation-log.md:111-113`).
+- Moving the console to a colder room did not change the time to fault
+  (`01-evidence.md:85`; `06-investigation-log.md:114`).
+- There is no temperature data in a coredump (all 28 `PT_NOTE` sections were
+  checked) or in the kernel log. Any thermal claim must come from exporter
+  metrics captured across the hang (`01-evidence.md:77`;
+  `06-investigation-log.md:97`, `214-215`).
+
+### Indicated
+
+- Thermal and liquid-metal replacement are not implicated in the recorded
+  crashes: there is no hotspot, no ramp, no throttling at full power, and the
+  failure time did not move when the console was cooled.
+- This is an absence-of-evidence result. It does not prove the console can never
+  overheat under a different workload, only that these crashes did not coincide
+  with a thermal signature.
+
+### Unreachable by this method
+
+- The payloads do not measure die temperature. Temperature evidence comes from
+  `ps5-exporter` on :9100, not from `ram-*` or `vram-*`.
+
+---
+
+## 5. What the crash records show
+
+### Established
+
+- **Two crash modes.** Mode A is a clean app crash: the title dies, the console
+  shows `CE-108255-1`, and the console stays up. Mode B is a hard freeze: no
+  dialog, power-button hold required, and the southbridge then logs
+  `80C00140` — the forced power-off, **not** the fault
+  (`01-evidence.md:8-18`; `06-investigation-log.md:21-40`).
+- **The southbridge was silent for clean crashes.** After clearing the errlog
+  and triggering Mode A crashes without touching the power button, the log
+  stayed empty. No power-sequence event, no APU halt, no kernel panic; the OS
+  survived every one of those crashes (`01-evidence.md:87-97`;
+  `06-investigation-log.md:119-143`).
+- **On 13.60, six crashes in two titles were all `0xa0d0c005`
+  `GPU_FAULT_PAGE_FAULT_ASYNC`.** The fault word was stable per direction:
+  GTA VI writes used permission `0x5`, raw `0x00141051`; Guardians of the
+  Galaxy reads used permission `0x3`, raw `0x00101031`
+  (`01-evidence.md:36-63`).
+
+  | title | access | permission | raw fault word | fault VA |
+  |---|---|---|---|---|
+  | GTA VI | Write | `0x5` | `0x00141051` | `0x148f47a000` (82 GiB) |
+  | GTA VI | Write | `0x5` | `0x00141051` | `0x14a2488000` (82 GiB) |
+  | GTA VI | Write | `0x5` | `0x00141051` | `0x11a2650000` (70 GiB) |
+  | Guardians of the Galaxy | Read | `0x3` | `0x00101031` | `0x20810000` (0.5 GiB) |
+  | Guardians of the Galaxy | Read | `0x3` | `0x00101031` | `0x1a88000` (26 MiB) |
+  | Guardians of the Galaxy | Read | `0x3` | `0x00101031` | `0x43c900004000` (69,412 GiB) |
+
+- Time to failure ranged from **3.5 s to 227.9 s**. `REMAP err:0` appeared in
+  every block, so the driver's remap step reported no error of its own
+  (`01-evidence.md:61-63`).
+- **On 12.00 the dominant family was different.** The kernel log recorded
+  `0xa0d0c00c` (`GPU_FAULT_SUSPENDPOINT_TIMEOUT_IN_RUN_ASYNC`) and its SUSPEND
+  variant `0xa0d0c00d`, with `suspendPoint() is not called for 45 seconds` and
+  `Killing Shell UI since HP3D has timed out`. One title also produced
+  `SIGSEGV` / page fault / `copyin: nonsleeping lock`
+  (`01-evidence.md:20-34`; `06-investigation-log.md:56-75`).
+
+### Indicated
+
+- The GPU is being handed addresses its page tables do not map, in **both
+  directions**, across two unrelated titles. A single title writing a bad
+  pointer cannot explain both directions across two engines
+  (`01-evidence.md:47-70`).
+- One fault VA, `0x43c900004000` (69,412 GiB), is not plausible as an
+  allocation. A game does not compute a pointer into the tens of terabytes; a
+  corrupted descriptor or page-table entry does (`01-evidence.md:57-59`).
+- The reading that fits is the address-translation path — page tables,
+  descriptors, or the memory holding them — not one title's buffer arithmetic
+  (`01-evidence.md:65-70`). That is an inference, not a direct measurement.
+
+### Unreachable by this method
+
+- These records cannot say whether the bad translation originates in the system
+  RAM backing the tables, in the GPU's translation logic, or in the driver/ring.
+  Separating those is the open question in [§7](#7-open-questions).
+
+---
+
+## 6. Prior-art corrections
+
+These are places where an earlier reading, in this repository or in another
+project, would point the next person in the wrong direction.
+
+### Established
+
+- **castation's 32 MB timeout is not a property of this hardware.** Their
+  `gpu_memory.cpp` records that 32 MB made every submission time out. On this
+  console 32 MiB fills and verifies with `mismatches=0` (2254 µs for one
+  dispatch), and a ten-minute soak at 32 MiB completed 14,419 dispatches with
+  `mismatches=0` (#38, size-sweep and soak comments; `02-architecture.md:151-156`).
+  Do not inherit their ceiling as a fact.
+- **"Only the first GPU submission executes" was our own missing call.** The
+  harness submitted and polled but did not call `sceAgcSuspendPoint`. Submission
+  0 fenced and read back; submissions 1–3 returned 0 and never wrote. It was
+  briefly read as a possible hardware fault in the command/completion path; it
+  was not (`06-investigation-log.md:240-264`; `02-architecture.md:107-119`).
+- **"The reference implementation stalls at round 2 too" was withdrawn.** The
+  castation `gpu_repeat` log showed `repeat: completed=0/300`, not a stall at
+  round 2. The earlier empty log was buffered output from a process that had not
+  flushed. The reference therefore neither confirms nor refutes our
+  second-submission stall (#33, 04:05Z comment).
+- **The packet path was replaced, not blamed on the console.** A single
+  `WRITE_DATA` pair works; hundreds per submission did not. The compute path was
+  adopted because it is proven, not because the hardware was declared broken
+  (#35; #37).
+
+### Indicated
+
+- The packet-path failure is a probe/design limitation. The same console runs a
+  compute shader and VideoOut from a payload (#33), so "the GPU cannot accept
+  our packets" is not a hardware conclusion.
+
+---
+
+## 7. Open questions
+
+The central question is still: **is the fault bad system RAM backing a
+GPU-mapped buffer, GPU address translation, or a driver/ring defect?** The
+current tests bound it; they do not separate it.
+
+| question | what the evidence already says | evidence that would separate it |
+|---|---|---|
+| **Bad system RAM backing a GPU-mapped buffer** (including page tables/descriptors) | CPU fill/verify is clean over 2 GiB (#19); GPU compute fill/verify is clean over 32 MiB for ten minutes (#38). But page tables are not cells (`01-evidence.md:128-145`). | Verify the memory that actually holds GPU page tables and descriptors, not just payload buffers. Correlate a fault VA with a physical page. Show corruption following a physical page across allocations, or a CPU pattern failure in the allocator's table pages. A title-scale allocation through a native app would also reach memory the payload cannot. |
+| **GPU address translation** (page tables, descriptors, or the memory holding them) | Faults occur in both directions, the raw word is stable per direction, one VA is 69,412 GiB, and `REMAP err:0` (`01-evidence.md:36-70`). The compute path translates 32 MiB correctly (#38). | Inject a deliberately bad descriptor or page-table entry and compare its fault with the games' fault. Dump and compare page-table entries for a fault VA. Run a GPU-side pattern over the exact buffer and VA a title used, at title scale. A known-good console would show whether the same page-table state faults. |
+| **Driver/ring defect** | 14,419 compute submissions completed in ten minutes with no fault (#38). The old packet path dropped/stalled on a second submission (#33), and the games crash independent of workload intensity (`01-evidence.md:99-108`; `06-investigation-log.md:156-171`). | Reproduce the games' submission sequence, or run a native title under instrumentation, and capture the ring/suspend state at the fault. Run the 1-hour/8-hour compute soak to see whether sustained traffic alone eventually stalls. Compare driver return codes and suspend-point state on a known-good console. |
+
+One discriminator is worth stating plainly: a fault that follows a **buffer**
+across CPU and GPU access points at the cells; a fault that follows an
+**address** across buffers points at translation; a fault that appears only with
+a **title-like submission sequence** points at the driver/ring.
+
+### Other outstanding evidence
+
+- No completed 1-hour or 8-hour `vram-pattern` run is recorded (#38;
+  `08-runbook.md:848-851`). The ten-minute soak is established; the long soak is
+  not.
+- `gpu-soak` has no hardware run recorded (`08-runbook.md:779`; #23). It is the
+  test that would separate "fails at rest" from "fails after sustained
+  submissions" on the packet path, but the compute path has now supplied the
+  sustained-submission evidence instead.
+- `ram-pattern` has no run above 2 GiB. Its clamp is 2048 MiB
+  (`payloads/ram-pattern/src/config.h:22`), so a 4 GiB run requires a code or
+  configuration change, and the operating system may still refuse one
+  allocation.
+
+---
+
+## What this document does not claim
+
+- It does not claim the console's RAM or VRAM is healthy. It claims the tested
+  allocations returned the bytes written to them, on the CPU side and on the
+  GPU compute path.
+- It does not claim the crashes are explained. The crash records point at
+  address translation; the payloads have not reproduced that fault.
+- It does not override the chronological record or the run book. Where an older
+  status table disagrees with a later issue transcript, the transcript cited
+  here is the newer evidence.
