@@ -33,18 +33,30 @@ int gpu_alloc_ladder(size_t requested_mib, size_t alignment, int memory_type,
                      gpu_alloc *out);
 
 /*
- * Arm the AGC-init watchdog. If sceAgcInit has not returned within
- * `timeout_ms`, a SIGALRM handler writes "RESULT: SKIP AGC init stalled"
- * through common/probe.c and terminates the process with _exit(3). Returns 0
- * on success, -1 if the timer could not be armed (the caller records that and
+ * Arm the watchdog for one driver-call phase. If the call has not returned
+ * within `timeout_ms`, a SIGALRM handler writes
+ * "RESULT: SKIP <phase> stalled" through common/probe.c and terminates the
+ * process with _exit(3). `phase` is copied at arm time (payloads pass a string
+ * literal such as "submit").
+ *
+ * The same timer can be re-armed before each call, which resets the deadline
+ * for that call; disarm as soon as the last call returns. Returns 0 on
+ * success, -1 if the timer could not be armed (the caller records that and
  * proceeds without a watchdog rather than aborting the run).
+ */
+int gpu_watchdog_arm_phase(unsigned timeout_ms, const char *phase);
+
+/*
+ * Arm the watchdog for AGC init. Equivalent to
+ * gpu_watchdog_arm_phase(timeout_ms, "AGC init"); kept as the original API so
+ * existing callers are unchanged.
  */
 int gpu_watchdog_arm(unsigned timeout_ms);
 
 /*
- * Disarm the watchdog after sceAgcInit returns. This also marks init as done,
- * so a SIGALRM that was already pending when init returned is a harmless no-op
- * rather than a spurious kill.
+ * Disarm the watchdog after a driver call returns. This also marks the call as
+ * done, so a SIGALRM that was already pending when it returned is a harmless
+ * no-op rather than a spurious kill.
  */
 void gpu_watchdog_disarm(void);
 

@@ -101,6 +101,12 @@ Step 4 is the actual GPU test: a ring timeout is exactly the
 `GPU_FAULT_SUSPENDPOINT_TIMEOUT` the console already produces, so a submission
 that never fences is the same failure the games hit, reproduced under control.
 
+`vram-pattern` defaults to one marker pair per submission (`batch=1`), matching
+the proven `gpu-smoke` call. `batch` can group up to 32 markers into one
+`sceAgcDriverSubmitDcb` call for an explicit experiment; larger submissions are
+not a default because a single call carrying many packets is what wedged the
+stack in issue #26.
+
 Shader compilation is a real dependency: the public `amdllpc` build must support
 `-gfxip=10.1.3`. Until that is in place `gpu-smoke` can only do clears and
 copies, which is still enough to exercise submission and completion.
@@ -125,14 +131,22 @@ Three pieces implement that contract (`common/gpu.c`, `common/gpu-lifecycle.c`):
    `RESULT: SKIP graphics stack previously wedged; reboot the console` before it
    touches AGC. On a fence timeout the process also leaves the marker, because a
    submission may still be in flight and the stack is plausibly wedged.
-2. **Init watchdog.** `sceAgcInit` can block, and a blocked init is precisely
-   the wedge that must not hang the loader. Before calling it, the payload arms
-   a timer (`init_timeout_ms`, default 5000); if init has not returned, a
-   `SIGALRM` handler writes `RESULT: SKIP AGC init stalled` through
+2. **Driver-call watchdog.** Driver calls can block, and a blocked call is
+   precisely the wedge that must not hang the loader. Before `sceAgcInit` the
+   payload arms a timer (`init_timeout_ms`, default 5000); `vram-pattern`
+   re-arms the same timer around every `sceAgcDriverSubmitDcb` call with the
+   phase name `submit`. If a call has not returned before its deadline, a
+   `SIGALRM` handler writes `RESULT: SKIP <phase> stalled` through
    `common/probe.c` and terminates with `_exit(3)` — the one place `_exit` is
-   allowed, because `main` is wedged and cannot return. The SDK does not expose
-   pthread (`libpthread.a` is an empty archive), so the watchdog is a
-   `setitimer`/signal handler rather than a thread.
+   allowed, because `main` is wedged and cannot return. The same path therefore
+   produces `RESULT: SKIP AGC init stalled` or `RESULT: SKIP submit stalled`
+   depending on which call blocked: **every driver call, not just init, is
+   deadline-covered.** Because the submission loop logs each `submit` call
+   before and after it returns, the log also names the last submission that did
+   return; per-second `tick submits=… elapsed_s=…` records make progress visible
+   without a klog. The SDK does not expose pthread (`libpthread.a` is an empty
+   archive), so the watchdog is a `setitimer`/signal handler rather than a
+   thread.
 3. **Allocation ladder.** Direct-memory allocation degrades instead of failing:
    the payload requests `size_mib` and then descends (requested, then halves,
    down to 4 MiB) until `sceKernelAllocateMainDirectMemory` succeeds, recording

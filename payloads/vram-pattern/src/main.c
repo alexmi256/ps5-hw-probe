@@ -13,14 +13,15 @@
  *     else corrupts a known value, and its offset is the interesting datum).
  *
  * A TYPE3 WRITE_DATA packet writes one 32-bit word, so markers are written as
- * two-packet pairs (low + high half), exactly as gpu-smoke does; the markers are
- * batched into a bounded number of submissions so a 64 MiB region completes in
- * seconds rather than a packet-per-submission eternity.
+ * two-packet pairs (low + high half), exactly as gpu-smoke does. By default one
+ * marker pair is one submission, matching the proven gpu-smoke path; the batch
+ * config key groups 1..32 markers into a single sceAgcDriverSubmitDcb call when
+ * a run explicitly asks for it.
  *
  * The loader passes no argv, so configuration comes from
  * /data/ps5-hw-probe/vram-pattern.conf (see config.h): optional size_mib,
- * markers, seed, fence_timeout_ms, init_timeout_ms and teardown_call lines.
- * Defaults stand when the file is absent or a key is missing.
+ * markers, batch, seed, fence_timeout_ms, init_timeout_ms and teardown_call
+ * lines. Defaults stand when the file is absent or a key is missing.
  *
  * Non-destructive: only the direct-memory regions this process allocated are
  * written. The verdict is written by common/probe.c; this file returns from
@@ -28,10 +29,13 @@
  * released (a submission may still be in flight; docs/07-agc-spike.md §6).
  *
  * GPU lifecycle safety (issue #24): a busy marker written before sceAgcInit
- * and cleared only after a clean teardown; an init watchdog that _exit(3)s if
- * sceAgcInit blocks past init_timeout_ms (the one place _exit is allowed, since
- * main is wedged); and an allocation ladder that degrades instead of failing on
- * one size. See common/gpu-lifecycle.c and docs/02-architecture.md, "GPU path".
+ * and cleared only after a clean teardown; a driver-call watchdog that
+ * _exit(3)s if sceAgcInit or any submission blocks past its deadline (the one
+ * place _exit is allowed, since main is wedged); and an allocation ladder that
+ * degrades instead of failing on one size. The submission loop records each
+ * call before and after it returns and emits a per-second tick, so a stalled
+ * call is identifiable from the log alone (issue #26). See
+ * common/gpu-lifecycle.c and docs/02-architecture.md, "GPU path".
  *
  * The WRITE_DATA packet layout, the 16-byte submission descriptor and the
  * cache-flush-before-submit idiom follow gpu-smoke, which follows
@@ -59,9 +63,6 @@
 
 /* 16 KiB alignment, matching gpu-smoke's reference allocation. */
 #define ALIGNMENT 0x4000u
-
-/* Markers batched per submission; keeps the submit count bounded. */
-#define MARKERS_PER_BATCH 64u
 
 /* Words per marker: WRITE_DATA low (5) + WRITE_DATA high (5) + NOP (2). */
 #define WORDS_PER_MARKER 12u
@@ -189,6 +190,9 @@ int main(void)
     vram_marker *markers = NULL;
     uint32_t *cmd_buf;
     unsigned batches;
+    unsigned submits_done = 0;
+    unsigned submit_timeout_ms;
+    int watchdog_logged = 0;
     int submit_errors = 0;
     int timed_out = 0;
     uint64_t fence_us = 0;
@@ -205,13 +209,17 @@ int main(void)
         probe_record("config=error path=%s", CONFIG_PATH);
         return probe_result(-1, "cannot read %s", CONFIG_PATH);
     }
-    probe_record("config=size_mib=%lu markers=%u seed=%lu "
+    probe_record("config=size_mib=%lu markers=%u batch=%u seed=%lu "
                  "fence_timeout_ms=%u init_timeout_ms=%u teardown_call=%u "
                  "rejected=%lu",
-                 (unsigned long)cfg.size_mib, cfg.markers,
+                 (unsigned long)cfg.size_mib, cfg.markers, cfg.batch,
                  (unsigned long)cfg.seed, cfg.fence_timeout_ms,
                  cfg.init_timeout_ms, cfg.teardown_call,
                  (unsigned long)rejected);
+
+    /* Every driver call gets the same deadline as AGC init; the phase name in
+     * the verdict tells the operator which call blocked. */
+    submit_timeout_ms = cfg.init_timeout_ms;
 
     /* Precondition: refuse if a previous run wedged and failed to clear the
      * busy marker. Checked before any AGC module is loaded. */
@@ -405,30 +413,73 @@ int main(void)
     cache_flush(surface, surface_bytes);
     cache_flush(cmd, cmd_words * sizeof(uint32_t));
 
-    /* 7. Submit the markers in bounded batches. */
-    batches = (cfg.markers + MARKERS_PER_BATCH - 1u) / MARKERS_PER_BATCH;
-    for (i = 0; i < batches; i++) {
-        size_t first = i * MARKERS_PER_BATCH;
-        size_t n = cfg.markers - first;
-        agc_submission desc;
-        int rc;
+    /* 7. Submit the markers, one packet pair per call by default. Each call is
+     * surrounded by the phase watchdog and two records: the pending line is
+     * on disk before the call, the rc line after it returns, so a stall leaves
+     * the culprit (and the last submission that did return) in the log. */
+    batches = (cfg.markers + cfg.batch - 1u) / cfg.batch;
+    {
+        struct timespec submit_t0;
+        uint64_t last_tick_us = 0;
 
-        if (n > MARKERS_PER_BATCH) {
-            n = MARKERS_PER_BATCH;
+        clock_gettime(CLOCK_MONOTONIC, &submit_t0);
+
+        for (i = 0; i < batches; i++) {
+            size_t first = i * cfg.batch;
+            size_t n = cfg.markers - first;
+            agc_submission desc;
+            int rc;
+
+            if (n > cfg.batch) {
+                n = cfg.batch;
+            }
+
+            if (gpu_watchdog_arm_phase(submit_timeout_ms, "submit") != 0) {
+                if (!watchdog_logged) {
+                    probe_record("watchdog=arm-failed phase=submit");
+                    watchdog_logged = 1;
+                }
+            } else if (!watchdog_logged) {
+                probe_record("watchdog=armed phase=submit timeout_ms=%u",
+                             submit_timeout_ms);
+                watchdog_logged = 1;
+            }
+
+            desc.words = cmd_buf + first * WORDS_PER_MARKER;
+            desc.count = (uint32_t)(n * WORDS_PER_MARKER);
+            desc.flag = 0;
+            desc.pad[0] = 0;
+            desc.pad[1] = 0;
+            desc.pad[2] = 0;
+
+            probe_record("submit i=%lu batch=%lu rc=pending",
+                         (unsigned long)i, (unsigned long)n);
+            rc = submit(&desc);
+            gpu_watchdog_disarm();
+            probe_record("submit i=%lu batch=%lu rc=0x%08x",
+                         (unsigned long)i, (unsigned long)n, (unsigned)rc);
+            if (rc != 0) {
+                submit_errors++;
+            }
+            submits_done++;
+
+            {
+                struct timespec now;
+                uint64_t spent_us;
+
+                clock_gettime(CLOCK_MONOTONIC, &now);
+                spent_us = elapsed_us(&submit_t0, &now);
+                if (spent_us >= last_tick_us + 1000000ULL) {
+                    probe_record("tick submits=%u elapsed_s=%lu", submits_done,
+                                 (unsigned long)(spent_us / 1000000ULL));
+                    last_tick_us = spent_us;
+                }
+            }
         }
 
-        desc.words = cmd_buf + first * WORDS_PER_MARKER;
-        desc.count = (uint32_t)(n * WORDS_PER_MARKER);
-        desc.flag = 0;
-        desc.pad[0] = 0;
-        desc.pad[1] = 0;
-        desc.pad[2] = 0;
-        rc = submit(&desc);
-        if (rc != 0) {
-            submit_errors++;
-            probe_record("submit=error batch=%lu code=0x%08x", (unsigned long)i,
-                         (unsigned)rc);
-        }
+        /* Every iteration disarmed after its own call returned; this makes the
+         * post-loop state explicit and covers the unexpected empty loop. */
+        gpu_watchdog_disarm();
     }
 
     /* 8. Fence on the last marker: the ring executes submissions in order, so

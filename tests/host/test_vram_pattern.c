@@ -262,6 +262,7 @@ static void test_config_defaults(void)
     vram_config_init(&cfg);
     CHECK(cfg.size_mib == 64u, "default size_mib %zu, want 64", cfg.size_mib);
     CHECK(cfg.markers == 2048u, "default markers %u, want 2048", cfg.markers);
+    CHECK(cfg.batch == 1u, "default batch %u, want 1", cfg.batch);
     CHECK(cfg.seed == 24242ull, "default seed %llu, want 24242",
           (unsigned long long)cfg.seed);
     CHECK(cfg.fence_timeout_ms == 5000u, "default fence_timeout_ms %u, want 5000",
@@ -281,6 +282,8 @@ static void test_config_parse(void)
           "size_mib=128 rejected");
     CHECK(vram_config_parse_line(&cfg, "markers=4096", strlen("markers=4096")) == 0,
           "markers=4096 rejected");
+    CHECK(vram_config_parse_line(&cfg, "batch=8", strlen("batch=8")) == 0,
+          "batch=8 rejected");
     CHECK(vram_config_parse_line(&cfg, "seed=999", strlen("seed=999")) == 0,
           "seed=999 rejected");
     CHECK(vram_config_parse_line(&cfg, "fence_timeout_ms=2000",
@@ -295,6 +298,7 @@ static void test_config_parse(void)
 
     CHECK(cfg.size_mib == 128u, "size_mib %zu, want 128", cfg.size_mib);
     CHECK(cfg.markers == 4096u, "markers %u, want 4096", cfg.markers);
+    CHECK(cfg.batch == 8u, "batch %u, want 8", cfg.batch);
     CHECK(cfg.seed == 999ull, "seed %llu, want 999", (unsigned long long)cfg.seed);
     CHECK(cfg.fence_timeout_ms == 2000u, "fence_timeout_ms %u, want 2000",
           cfg.fence_timeout_ms);
@@ -327,6 +331,16 @@ static void test_config_clamp_and_reject(void)
     CHECK(vram_config_parse_line(&cfg, "markers=999999", strlen("markers=999999")) == 0,
           "markers huge rejected");
     CHECK(cfg.markers == VRAM_CONFIG_MARKERS_MAX, "markers huge not clamped to max");
+
+    vram_config_init(&cfg);
+    CHECK(vram_config_parse_line(&cfg, "batch=0", strlen("batch=0")) == 0,
+          "batch=0 rejected");
+    CHECK(cfg.batch == VRAM_CONFIG_BATCH_MIN, "batch=0 not clamped to min");
+
+    vram_config_init(&cfg);
+    CHECK(vram_config_parse_line(&cfg, "batch=999", strlen("batch=999")) == 0,
+          "batch huge rejected");
+    CHECK(cfg.batch == VRAM_CONFIG_BATCH_MAX, "batch huge not clamped to max");
 
     vram_config_init(&cfg);
     CHECK(vram_config_parse_line(&cfg, "init_timeout_ms=0",
@@ -365,6 +379,11 @@ static void test_config_clamp_and_reject(void)
     CHECK(vram_config_parse_line(&cfg, "markers=banana", strlen("markers=banana")) == -1,
           "garbage markers not rejected");
     CHECK(cfg.markers == 2048u, "garbage changed markers to %u", cfg.markers);
+
+    vram_config_init(&cfg);
+    CHECK(vram_config_parse_line(&cfg, "batch=abc", strlen("batch=abc")) == -1,
+          "garbage batch not rejected");
+    CHECK(cfg.batch == 1u, "garbage changed batch to %u", cfg.batch);
 
     vram_config_init(&cfg);
     CHECK(vram_config_parse_line(&cfg, "seed=12x3", strlen("seed=12x3")) == -1,

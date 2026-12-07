@@ -23,6 +23,8 @@
 #define VRAM_CONFIG_SIZE_MIB_MAX 512u
 #define VRAM_CONFIG_MARKERS_MIN 1u
 #define VRAM_CONFIG_MARKERS_MAX 16384u
+#define VRAM_CONFIG_BATCH_MIN 1u
+#define VRAM_CONFIG_BATCH_MAX 32u
 #define VRAM_CONFIG_FENCE_TIMEOUT_MS_MIN 1u
 #define VRAM_CONFIG_FENCE_TIMEOUT_MS_MAX 60000u
 #define VRAM_CONFIG_INIT_TIMEOUT_MS_MIN 1u
@@ -33,6 +35,7 @@
 /* Defaults, applied when the file is absent or a key is missing. */
 #define VRAM_CONFIG_DEFAULT_SIZE_MIB 64u
 #define VRAM_CONFIG_DEFAULT_MARKERS 2048u
+#define VRAM_CONFIG_DEFAULT_BATCH 1u
 #define VRAM_CONFIG_DEFAULT_SEED 24242ull
 #define VRAM_CONFIG_DEFAULT_FENCE_TIMEOUT_MS 5000u
 #define VRAM_CONFIG_DEFAULT_INIT_TIMEOUT_MS 5000u
@@ -41,6 +44,7 @@
 typedef struct {
     size_t size_mib;         /* requested allocation size, MiB */
     unsigned markers;        /* number of 8-byte GPU write slots */
+    unsigned batch;          /* markers per sceAgcDriverSubmitDcb call */
     uint64_t seed;           /* PRNG seed for the CPU fill and sentinels */
     unsigned fence_timeout_ms; /* fence/marker poll deadline, ms */
     unsigned init_timeout_ms;  /* AGC init watchdog deadline, ms */
@@ -59,7 +63,8 @@ void vram_config_init(vram_config *cfg);
  *      field is left unchanged.
  *
  * size_mib is clamped to [VRAM_CONFIG_SIZE_MIB_MIN, VRAM_CONFIG_SIZE_MIB_MAX],
- * markers to [VRAM_CONFIG_MARKERS_MIN, VRAM_CONFIG_MARKERS_MAX], and
+ * markers to [VRAM_CONFIG_MARKERS_MIN, VRAM_CONFIG_MARKERS_MAX], batch to
+ * [VRAM_CONFIG_BATCH_MIN, VRAM_CONFIG_BATCH_MAX], and
  * fence_timeout_ms to [VRAM_CONFIG_FENCE_TIMEOUT_MS_MIN,
  * VRAM_CONFIG_FENCE_TIMEOUT_MS_MAX]; init_timeout_ms is clamped to
  * [VRAM_CONFIG_INIT_TIMEOUT_MS_MIN, VRAM_CONFIG_INIT_TIMEOUT_MS_MAX];

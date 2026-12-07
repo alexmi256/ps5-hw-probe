@@ -17,7 +17,7 @@ help: ## show this help
 HOST_CC     ?= cc
 HOST_CFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror
 
-check: out/test_patterns out/test_probe out/test_ram_pattern out/test_ram_soak out/test_gpu_smoke out/test_gpu_soak out/test_vram_pattern out/test_gpu ## run host unit tests (no SDK, no console)
+check: out/test_patterns out/test_probe out/test_ram_pattern out/test_ram_soak out/test_gpu_smoke out/test_gpu_soak out/test_vram_pattern out/test_gpu out/test_watchdog ## run host unit tests (no SDK, no console)
 	@./out/test_patterns
 	@./out/test_probe
 	@./out/test_ram_pattern
@@ -26,6 +26,7 @@ check: out/test_patterns out/test_probe out/test_ram_pattern out/test_ram_soak o
 	@./out/test_gpu_soak
 	@./out/test_vram_pattern
 	@./out/test_gpu
+	@./out/test_watchdog
 	@bash tests/host/test_tools.sh
 
 out/test_patterns: tests/host/test_patterns.c common/patterns.c common/patterns.h
@@ -59,6 +60,10 @@ out/test_gpu_soak: tests/host/test_gpu_soak.c payloads/gpu-soak/src/config.c pay
 out/test_gpu: tests/host/test_gpu.c common/gpu.c common/gpu.h
 	@mkdir -p out
 	$(HOST_CC) $(HOST_CFLAGS) -o $@ tests/host/test_gpu.c common/gpu.c
+
+out/test_watchdog: tests/host/test_watchdog.c common/gpu-lifecycle.c common/gpu-lifecycle.h common/gpu.c common/gpu.h common/probe.c common/probe.h
+	@mkdir -p out
+	$(HOST_CC) $(HOST_CFLAGS) -o $@ tests/host/test_watchdog.c common/gpu-lifecycle.c common/gpu.c common/probe.c -ldl
 
 docker-build: ## build the reference build image
 	$(DOCKER) build -t $(IMAGE) docker/
