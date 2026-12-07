@@ -1,0 +1,1015 @@
+# Run book
+
+This is the operator's document for issue #11. It answers two questions: how do
+I run each component test, and what does the log I get back mean? It is written
+for the owner in three months, or for anyone else who inherits the console and
+the repository.
+
+The engineering rules are in [`00-brief.md`](00-brief.md) and
+[`03-conventions.md`](03-conventions.md); this document does not replace them.
+
+**Status at this commit.** Five hardware results are recorded in this
+repository: two `ram-pattern` runs, two `ram-soak` runs and one `gpu-smoke` run
+(`01-evidence.md:110-177`). `hello-log` has no stored hardware transcript.
+`gpu-soak` has no hardware run at all (#23). `vram-pattern` is blocked: its code
+is merged (#22) but the recorded hardware attempt stalled inside a driver call
+(#26), and the fix (#27) has not run on hardware. Do not read this document as
+a claim that every test has passed.
+
+**Citation convention.** A factual statement is followed by a document line, a
+source file line, or an issue number. A statement with no citation is guidance
+about how to operate the tests, not a measured result. Logs quoted here are from
+`01-evidence.md` or the issue named beside them; nothing has been invented for
+this document.
+
+---
+
+## 1. Preconditions
+
+### 1.1 The console
+
+The console must already be jailbroken and reachable on the LAN. Payload
+delivery is out of scope: you bring an exploited console and an ELF loader
+(`README.md:11-13`). The owner must be present, because the console is the
+artefact under test and its state is evidence (`03-conventions.md:158-165`).
+
+Every transcript must name the firmware version. A verdict compared across
+firmware versions without it is meaningless (`03-conventions.md:99-107`;
+`02-architecture.md:237`). Every hardware result in this repository is from
+firmware **13.60** (`01-evidence.md:112`).
+
+Before anything else, probe the console. The script checks all four ports with a
+per-port deadline and distinguishes "refused" (host up, service down) from
+"timeout" (no answer) (`tools/ps5-status.sh:52-95`):
+
+```bash
+tools/ps5-status.sh --host 192.168.8.170
+```
+
+| exit | meaning | what to do |
+|---|---|---|
+| `0` | loader port 9021 is open | ready to send |
+| `2` | host answers, but 9021 is closed | the loader is not running; do not send |
+| `3` | nothing answers at all | the console is off or hung; power-cycle is the owner's call |
+
+These exit codes are defined in `tools/ps5-status.sh:14-17` and produced by
+`tools/ps5-status.sh:89-95`.
+
+### 1.2 Services, and which ones are required
+
+| port | service | required | why |
+|---|---|---|---|
+| `9021` | `elfldr` | yes | every payload is streamed here; `elfldr` on 9021 is the expected loader (`README.md:13`, `02-architecture.md:5-7`) |
+| `2121` | FTP, normally `ftpsrv` | yes | the verdict is a flat file on the console, fetched over FTP (`02-architecture.md:178-206`); `tools/burn-in.sh:30-31` uses 2121 |
+| `3232` | `klogsrv` | optional | live kernel log, useful when a test hangs (`01-evidence.md:20`; `06-investigation-log.md:56-58`) |
+| `9100` | `ps5-exporter` | optional | telemetry during a hang (`01-evidence.md:79-85`; `06-investigation-log.md:104-117`) |
+
+In payload terms, the console must have `elfldr` loaded and listening on 9021
+(`README.md:11-13`; `02-architecture.md:5-7`) and an FTP server such as `ftpsrv`
+on 2121. `klogsrv` and `ps5-exporter` are optional, but load them before a GPU
+or soak run if you want evidence from a hang; starting them after a freeze is
+too late for the fault. This repository does not ship or install these
+services; it consumes an already-exploited console.
+
+`ftpsrv v1.16-ng` is the recommended FTP server: it implements `NLST`, `CWD`,
+`MLSD` and `MLST`, and lists directories normally
+(`06-investigation-log.md:223-227`). The autoloaded `ftpsrv v0.22` does not
+implement those commands, and its `RETR`/`SIZE` stop working below path depth 3
+(`02-architecture.md:187-190`). The tests in this runbook fetch exact flat paths
+such as `/data/probe-ram-pattern.log`, so v0.22 is sufficient for the verdicts;
+v1.16-ng, or another server that can list, is needed when you want to inspect
+the filesystem rather than fetch a known name.
+
+**The loader does not relay payload stdout.** On firmware 13.60, `elfldr`
+accepts the ELF, closes the connection immediately, and the payload's `printf`
+output is lost; the only proof of execution is the kernel log line
+`# process pid=N, payload.elf calls exit() exit_value=0`
+(`02-architecture.md:180-186`). That is why every payload writes a flat file and
+why `tools/run.sh` will normally exit with `UNKNOWN (console stopped
+responding)` even when the test ran perfectly. Read the file, not the runner's
+exit code.
+
+### 1.3 One GPU payload per boot, and the `gpu-busy` marker
+
+The graphics stack is **not safe to re-drive within one boot**. On firmware
+13.60, repeated GPU payload runs wedged it: four processes died at one address
+(the AGC compositor, an `eboot.bin`, two system processes), direct-memory
+allocation began returning `0x80020023`, and a later `vram-pattern` run hung
+after writing only its config line (`02-architecture.md:114-123`; #24). The
+operational rule is therefore:
+
+> **Run one GPU payload, read its verdict, then reboot before running any other
+> GPU payload.** A payload that returns normally has cleared the marker; a
+> payload that hangs has left it, and the console needs a power cycle before the
+> next attempt (`02-architecture.md:173-176`).
+
+`gpu-soak` and `vram-pattern` implement this rule. Before their first AGC call
+they write `/data/ps5-hw-probe/gpu-busy`, and they remove it after a clean
+teardown (or when init was refused before anything was initialised)
+(`02-architecture.md:127-133`; `common/gpu.c:16`, `63-85`;
+`payloads/gpu-soak/src/main.c:351-359`;
+`payloads/vram-pattern/src/main.c:283-291`). If a
+previous run left the marker, they refuse with
+`RESULT: SKIP graphics stack previously wedged; reboot the console` before
+touching AGC (`payloads/gpu-soak/src/main.c:292-297`;
+`payloads/vram-pattern/src/main.c:224-229`). Presence is tested as "exists and
+is non-empty"; an empty file counts as absent (`common/gpu.c:49-61`).
+
+**`gpu-smoke` predates that machinery and does not participate in it.** Its
+`main.c` has no `gpu_marker_*` call and its Makefile does not link
+`common/gpu.c` or `common/gpu-lifecycle.c` (`payloads/gpu-smoke/Makefile:21-23`;
+`payloads/gpu-smoke/src/main.c:153-227`). It neither sets nor checks the marker,
+and it has no driver-call watchdog. For `gpu-smoke` the one-payload-per-boot
+rule is manual: check the marker before it, treat it as the first GPU payload
+after a boot, and reboot after it.
+
+The marker is a **lifecycle flag, not a hardware verdict**. It means "a GPU
+payload started, and did not complete a clean teardown"; it does not say why,
+and it does not prove the GPU is damaged (`02-architecture.md:127-133`). A
+stalled driver call or a hard freeze also leaves it set.
+
+### 1.4 Before every run
+
+1. **Probe.** `tools/ps5-status.sh` must exit 0 (`tools/ps5-status.sh:89-95`).
+2. **Record the three identifiers.** Builder, SDK release and firmware; see
+   section 6 (`03-conventions.md:99-107`).
+3. **Know the boot state.** No game and no other GPU payload in this boot. For
+   any GPU payload, check the marker (section 1.5); for `gpu-smoke`, reboot
+   first if you are unsure.
+4. **Build in the reference container.** A host build with clang 23 produces a
+   different ELF (OS/ABI FreeBSD, entry `0x0`) and is for iteration only
+   (`03-conventions.md:84-97`).
+5. **Truncate the target log before sending.** At this commit `probe_open()`
+   opens the log with `O_TRUNC` (`common/probe.c:41`), so a new run overwrites
+   the old one; truncating first also prevents a poll from reading a stale
+   `RESULT:` before the payload starts.
+6. **Send, wait for `RESULT:`, fetch the log.** Do not rely on the loader socket.
+7. **Save the transcript.** The payload log has no timestamp (`common/probe.c:54`);
+   `tools/run.sh` writes one into its own header (`tools/run.sh:99-108`).
+8. **Reboot after any GPU payload** before the next one (`02-architecture.md:173-176`).
+
+Payload ELFs are gitignored (`*.elf` in `.gitignore`), so a fresh checkout has no
+binaries. A long run legitimately refuses with `no such payload ... (build it
+first)` if you forgot to build (#19 comment).
+
+### 1.5 Commands used below
+
+Build inside the container. The image is the reference environment
+(`03-conventions.md:32-58`); the repository is mounted at `/work` and
+`PS5_PAYLOAD_SDK` is exported by the image (`docker/Dockerfile:52-61`).
+
+```bash
+make docker-build
+make docker-shell
+# now inside the container:
+for p in hello-log ram-pattern ram-soak gpu-smoke gpu-soak vram-pattern; do
+    make -C "payloads/$p"
+done
+```
+
+The build shell is a container; `exit` back to the host before running the
+per-test send/fetch blocks below, or define the helpers in that shell. The ELF
+appears in the host's `payloads/<name>/` because the repository is mounted at
+`/work` (`Makefile:8`, `74-75`; `docker/Dockerfile:61`).
+
+On the host, these helpers keep the per-test commands short. They use the same
+FTP method as `tools/burn-in.sh`: full paths, no `CWD`, because the console's
+`ftpsrv v0.22` does not implement `CWD` (`tools/burn-in.sh:162-191`).
+
+```bash
+export HOST=192.168.8.170
+FTP="curl -sS --connect-timeout 5 --max-time 20 --ftp-method nocwd"
+
+get() {  # get <remote-path> <local-file>
+    $FTP "ftp://$HOST:2121$1" -o "$2"
+}
+
+put() {  # put <remote-path> <local-file>
+    $FTP -Q "*MKD /data/ps5-hw-probe" -T "$2" "ftp://$HOST:2121$1"
+}
+
+truncate_log() {  # truncate_log <remote-path>
+    : > /tmp/empty
+    put "$1" /tmp/empty
+}
+
+wait_log() {  # wait_log <remote-path> <local-file> <seconds>
+    local end=$(( $(date +%s) + $3 ))
+    while [ "$(date +%s)" -lt "$end" ]; do
+        get "$1" "$2" 2>/dev/null || true
+        grep -q '^RESULT:' "$2" 2>/dev/null && return 0
+        sleep 5
+    done
+    get "$1" "$2" 2>/dev/null || true
+    grep -q '^RESULT:' "$2" 2>/dev/null
+}
+```
+
+Send with the repository runner:
+
+```bash
+tools/run.sh "payloads/<name>/<name>.elf" --host "$HOST" --out transcripts || true
+```
+
+`tools/run.sh` probes 9021 first and refuses if it is closed
+(`tools/run.sh:73-91`), streams the ELF, reads the loader reply until EOF or the
+deadline, and classifies the transcript only by whether it contains a line
+starting with `RESULT:` (`tools/run.sh:113-144`). Because stdout is not relayed
+(`02-architecture.md:180-186`), exit 3 and `UNKNOWN (console stopped
+responding)` are the **normal** outcome for a healthy payload. The `|| true`
+above is deliberate: the file is the receipt.
+
+Check the GPU marker:
+
+```bash
+if get /data/ps5-hw-probe/gpu-busy /tmp/gpu-busy 2>/dev/null && [ -s /tmp/gpu-busy ]; then
+    echo "gpu-busy present: reboot before any GPU payload"
+else
+    echo "gpu-busy absent or empty: the stack is not marked wedged"
+fi
+```
+
+Upload a config with `put`, for example:
+
+```bash
+put /data/ps5-hw-probe/ram-pattern.conf /tmp/ram-pattern.conf
+```
+
+---
+
+## 2. The tests
+
+Each section follows the same shape: what it exercises, the exact commands, the
+expected duration, what each verdict means for **this** test, what a PASS does
+not prove, and the log lines that matter. All payloads write key=value records
+and put `RESULT:` last (`common/probe.c:64-115`; `03-conventions.md:123-135`).
+
+### 2.1 `hello-log`
+
+**Exercises.** The delivery and logging channel rather than hardware: it opens
+`/data/probe-hello-log.log`, writes two records and a verdict, and returns from
+`main` (`payloads/hello-log/src/main.c:15-22`; `common/probe.c:26-115`). It is
+the M1 "a payload loads, prints and exits" check (`04-delivery-plan.md:7`).
+
+**Build.**
+
+```bash
+make docker-build
+make docker-shell
+make -C payloads/hello-log
+```
+
+**Run and fetch.**
+
+```bash
+truncate_log /data/probe-hello-log.log
+tools/run.sh payloads/hello-log/hello-log.elf --host "$HOST" --out transcripts || true
+wait_log /data/probe-hello-log.log /tmp/hello.log 15
+cat /tmp/hello.log
+```
+
+**The path is a trap.** `probe_open("hello-log", ...)` constructs
+`/data/probe-hello-log.log` (`common/probe.c:33-40`), but the payload's own
+`channel=` record still says `/data/probe-hello.log`
+(`payloads/hello-log/src/main.c:20`). Fetch the constructed path first; an older
+build wrote the shorter path (#14; `git show
+a896138:payloads/hello-log/src/main.c`), so try `/data/probe-hello.log` only if
+the first is absent. The record is wrong, not the file.
+
+**Expected duration.** No timed loop; seconds. No hardware timing is recorded
+for this payload. Issue #2 describes the flat-file mechanism as proven by
+`hello-log`, but no transcript from that run is stored in this repository, so
+the table in section 3 marks it as having no recorded hardware transcript rather
+than as a PASS.
+
+**Verdicts for this test.**
+
+| verdict | meaning here |
+|---|---|
+| `RESULT: PASS` | the payload loaded, wrote the records, wrote the verdict and returned |
+| `RESULT: FAIL` | not produced by this payload: it has no failing measurement (`payloads/hello-log/src/main.c:15-22`) |
+| `RESULT: SKIP` | not produced: it has no skip path |
+| no log / no `RESULT:` | a build, loader, FTP or path failure. It is **not** a memory or GPU result |
+
+**What a PASS does not prove.** That any component works. It proves only that
+one ELF loaded, executed, wrote to `/data` and returned; it says nothing about
+RAM, the GPU, or the rest of the matrix.
+
+**Lines that matter.**
+
+| line | why |
+|---|---|
+| `probe=hello-log version=0.1.0` | the payload actually ran (`common/probe.c:54`) |
+| `channel=flat-file path=...` | the channel record; note the path mismatch above |
+| `note=written by the payload process, read back over FTP` | second record, proving per-line writes |
+| `RESULT: PASS` | last line, fsynced (`common/probe.c:108-111`) |
+
+### 2.2 `ram-pattern`
+
+**Exercises.** GDDR6 through the CPU by allocating `size_mib`, then filling and
+verifying every 64-bit word with each of four patterns for `passes` rounds, and
+rewriting the whole buffer before every verify so a stale cache line cannot mask
+a bad cell (`payloads/ram-pattern/src/main.c:86-142`;
+`common/patterns.c:49-87`).
+
+**Build.**
+
+```bash
+make docker-build
+make docker-shell
+make -C payloads/ram-pattern
+```
+
+**Configure.** Defaults are 512 MiB, 4 passes and seed 24242; `size_mib` is
+clamped to 1..2048 and `passes` to 1..64
+(`payloads/ram-pattern/src/config.h:21-29`). Upload an explicit config so the
+log is self-describing:
+
+```bash
+cat > /tmp/ram-pattern.conf <<'EOF'
+size_mib=512
+passes=4
+seed=24242
+EOF
+put /data/ps5-hw-probe/ram-pattern.conf /tmp/ram-pattern.conf
+```
+
+**Run and fetch.**
+
+```bash
+truncate_log /data/probe-ram-pattern.log
+tools/run.sh payloads/ram-pattern/ram-pattern.elf --host "$HOST" --out transcripts || true
+wait_log /data/probe-ram-pattern.log /tmp/ram-pattern.log 300
+cat /tmp/ram-pattern.log
+```
+
+**Expected duration.** Run 1 (512 MiB, 4 passes, 4 patterns) measured about
+6.8 s total across the four pattern records (#4). Run 2 (2048 MiB, 2 passes)
+takes minutes; `01-evidence.md:132` records about 55 s per pattern at 2 GiB.
+Allow 4 min for the 2 GiB case.
+
+**Verdicts for this test.**
+
+| verdict | meaning here |
+|---|---|
+| `RESULT: PASS` | all four patterns, every pass, every word read back correctly (total errors 0) |
+| `RESULT: FAIL n errors` | at least one word differed; look for `pattern=... pass=0` and `mismatch` lines. `n` is the total bad words across patterns (`payloads/ram-pattern/src/main.c:122-152`) |
+| `RESULT: SKIP ...` | the test did not run: `short allocation` (`obtained_mib=0`) or an unreadable config (`payloads/ram-pattern/src/main.c:63-82`). A skip is not a clean memory result |
+
+**What a PASS does not prove.** It does not test the GPU's view of memory or
+the page tables, and it does not cover the whole console: 512 MiB or 2 GiB is a
+fraction of the 16 GiB the machine has (`01-evidence.md:136-145`;
+`configs/README.md:38-46`). It exercises the CPU's path to the cells, not the
+GPU read path that the crash evidence also implicates
+(`01-evidence.md:49-59`). A single pass can also miss an intermittent cell,
+which is why `ram-soak` exists (`configs/README.md:14-18`).
+
+**Lines that matter.**
+
+| line | why |
+|---|---|
+| `probe=ram-pattern version=...` | start of this run |
+| `config=size_mib=... passes=... seed=... rejected=...` | what actually ran, including clamped values and dropped config lines (`payloads/ram-pattern/src/main.c:70-72`) |
+| `alloc=requested_mib=... obtained_mib=...` | the size actually obtained; a silent fallback would invalidate the run (`03-conventions.md:117-118`) |
+| `pattern=<name> pass=1 errors=0 time_us=...` | one line per pattern on a clean run |
+| `pattern=<name> pass=0 errors=... first=0x...` | the first bad offset for that pattern (`payloads/ram-pattern/src/main.c:124-139`) |
+| `mismatch offset=... expected=... got=...` | up to eight examples; the offsets are the datum |
+| `RESULT: PASS` or `RESULT: FAIL n errors` | the verdict |
+
+If a request for 4096 MiB appears as 2048 in the log, that is the documented
+clamp, not corruption (`01-evidence.md:147-149`;
+`payloads/ram-pattern/src/config.h:21-24`).
+
+### 2.3 `ram-soak`
+
+**Exercises.** Sustained CPU-side GDDR6 traffic for a bounded wall-clock time in
+sequential, seeded-random or `mode=all` sweeps, where `mode=all` cycles all four
+patterns and counts completed full passes
+(`payloads/ram-soak/src/soak.h:30-47`; `payloads/ram-soak/src/soak.c:293-356`).
+It is the test for a fault that needs minutes of traffic, not one fill
+(`configs/README.md:14-18`).
+
+**Build.**
+
+```bash
+make docker-build
+make docker-shell
+make -C payloads/ram-soak
+```
+
+**Run the 60 s smoke profile** (matching the first recorded soak):
+
+```bash
+cat > /tmp/ram-soak-60s.conf <<'EOF'
+size_mib=256
+seconds=60
+mode=mixed
+tick_s=1
+seed=24242
+EOF
+tools/burn-in.sh /tmp/ram-soak-60s.conf --host "$HOST"
+```
+
+**Run the one-hour profile:**
+
+```bash
+tools/burn-in.sh configs/ram-soak-1h.conf --host "$HOST"
+```
+
+`tools/burn-in.sh` uploads the profile to `/data/ps5-hw-probe/ram-soak.conf`,
+truncates `/data/probe-ram-soak.log`, sends the ELF, polls the log, and captures
+the verdict and log path (`tools/burn-in.sh:195-267`). It uses the FTP method
+above and never retries a silent console (`tools/burn-in.sh:162-191`,
+`216-252`).
+
+**Expected duration.** The configured `seconds` plus at most 120 s of margin
+(`tools/burn-in.sh:216-219`): a 60 s run finishes within about 3 minutes of
+wall clock including polling; the 3600 s run took one hour in practice (#19).
+The first poll interval is 60 s by default (`tools/burn-in.sh:32`).
+
+**Verdicts for this test.**
+
+| verdict | meaning here |
+|---|---|
+| `RESULT: PASS` | `errors=0`: every verified word across the run read back correctly |
+| `RESULT: FAIL n errors` | a mismatch was seen; the run stops early after 1000 bad words (`payloads/ram-soak/src/soak.h:22-25`). `first_error_us=` and `mismatch` lines say when and where |
+| `RESULT: SKIP ...` | did not run: short allocation, shuffle allocation failure, or unreadable config (`payloads/ram-soak/src/main.c:66-105`) |
+| `UNKNOWN (console stopped answering)` | no verdict; the console went silent or the run outlasted its deadline. This is not a PASS or a SKIP (`tools/burn-in.sh:221-252`) |
+
+**What a PASS does not prove.** The same boundary as `ram-pattern`: CPU side
+only, one allocation (the recorded runs use 2 GiB, 12.5% of 16 GiB), and a
+bounded duration (`configs/README.md:38-46`). The config permits up to 8192 MiB
+(`payloads/ram-soak/src/config.h:24-25`), but the console may refuse an
+allocation that large; the log's `alloc=` line is the authority. "Clean for 60 s
+but the app still crashes" is exactly the matrix row that points at the GPU
+path, not at a pass (`04-delivery-plan.md:68`).
+
+**Lines that matter.**
+
+| line | why |
+|---|---|
+| `config=size_mib=... seconds=... mode=... tick_s=... seed=...` | what ran (`payloads/ram-soak/src/main.c:74-78`) |
+| `tick elapsed_s=... bytes=... errors=...` | progress; the last tick before a hang is the useful one |
+| `pass=<n> pattern=<name>` | a completed full pass in `mode=all` (`payloads/ram-soak/src/main.c:45-50`) |
+| `soak=mode=... bytes=... verified=... seconds=... throughput_mib_s=... pass=...` | totals; `verified=` is the number to quote (`payloads/ram-soak/src/main.c:115-121`) |
+| `errors=0` or `errors=... first_error_us=...` | the mismatch summary (`payloads/ram-soak/src/main.c:123-135`) |
+| `RESULT: ...` | the verdict |
+
+### 2.4 `gpu-smoke`
+
+**Exercises.** One GPU submission: load `libSceAgc.sprx` and
+`libSceAgcDriver.sprx`, initialise AGC, allocate and map 1 MiB of direct
+memory, submit one two-packet `WRITE_DATA` that writes a 64-bit value at offset
+512 KiB, wait on that marker with a bounded deadline, and read it back
+(`payloads/gpu-smoke/src/main.c:185-339`). The value is derived from
+`value_seed` and the iteration, so a no-op GPU cannot be mistaken for a write
+(`payloads/gpu-smoke/src/main.c:71-84`, `268-270`).
+
+**Build.**
+
+```bash
+make docker-build
+make docker-shell
+make -C payloads/gpu-smoke
+```
+
+**Check the marker first.** `gpu-smoke` will not check it for you:
+
+```bash
+if get /data/ps5-hw-probe/gpu-busy /tmp/gpu-busy 2>/dev/null && [ -s /tmp/gpu-busy ]; then
+    echo "reboot before gpu-smoke"
+    exit 1
+fi
+```
+
+**Configure.** Defaults are a 3000 ms fence timeout, one iteration and seed
+24242 (`payloads/gpu-smoke/src/config.h:27-30`):
+
+```bash
+cat > /tmp/gpu-smoke.conf <<'EOF'
+fence_timeout_ms=3000
+iterations=1
+value_seed=24242
+EOF
+put /data/ps5-hw-probe/gpu-smoke.conf /tmp/gpu-smoke.conf
+```
+
+**Run and fetch.**
+
+```bash
+truncate_log /data/probe-gpu-smoke.log
+tools/run.sh payloads/gpu-smoke/gpu-smoke.elf --host "$HOST" --out transcripts || true
+wait_log /data/probe-gpu-smoke.log /tmp/gpu-smoke.log 60
+cat /tmp/gpu-smoke.log
+```
+
+**Expected duration.** One submission fenced in **15.5 ms** on firmware 13.60,
+so the test itself is seconds (#7; `01-evidence.md:159-167`). With `iterations`
+greater than one, allow up to `iterations * fence_timeout_ms` plus init. There
+is **no watchdog** in this payload: if `sceAgcInit` blocks, there is no
+`RESULT:` and no duration bound.
+
+**Verdicts for this test.**
+
+| verdict | meaning here |
+|---|---|
+| `RESULT: PASS` | AGC initialised, the allocation and mapping succeeded, every iteration submitted, fenced and read back exactly |
+| `RESULT: FAIL n errors` | a real failure: `agc_init` returned non-zero, a submit returned an error, a fence timed out, or the readback differed (`payloads/gpu-smoke/src/main.c:222-339`) |
+| `RESULT: SKIP ...` | did not run: AGC modules or entry points unavailable, direct allocation/map refused, or unreadable config (`payloads/gpu-smoke/src/main.c:171-220`, `229-251`) |
+
+On `fence=timeout` the payload deliberately does **not** unmap or release the
+region, because a submission may still be in flight
+(`payloads/gpu-smoke/src/main.c:341-347`). Reboot before any further GPU work
+even if the console still answers.
+
+**What a PASS does not prove.** One submission is a smoke test
+(`01-evidence.md:173-177`). It verifies **8 bytes** at the marker; the other
+1 MiB minus 8 B is not checked. It does not prove sustained submission
+(`gpu-soak`), a large GPU-written surface (`vram-pattern`), shader/draw
+execution (none of these tests draw), or that the GPU's page tables are sound.
+It also does not exercise GPU reads of memory.
+
+**Lines that matter.**
+
+| line | why |
+|---|---|
+| `config=fence_timeout_ms=... iterations=... value_seed=...` | what ran (`payloads/gpu-smoke/src/main.c:180-183`) |
+| `module=libSceAgc.sprx load=ok` / `libSceAgcDriver.sprx load=ok` | the modules were reachable |
+| `agc_init=0x00000000` | init succeeded; a non-zero code is the failure datum |
+| `direct=allocate=... offset=...` and `direct=map=... address=...` | the 1 MiB region was obtained |
+| `iter=0 submit=ok value=...` | the packet pair was accepted |
+| `iter=0 fence=ok elapsed_us=...` | the GPU completed within the deadline |
+| `iter=0 readback=ok` or `readback=mismatch got=... expected=...` | the GPU's write matched or did not |
+| `iter=0 fence=timeout ...` / `readback=timeout ...` | the ring-timeout path; this is the fault the games hit (`02-architecture.md:100-102`) |
+| `RESULT: ...` | the verdict |
+
+### 2.5 `gpu-soak`
+
+**Exercises.** Repetition of the proven submission path: a 1 MiB direct
+allocation, a fresh 64-bit marker value per iteration, a bounded fence, and a
+readback every `verify_every` iterations and on the last fenced one
+(`payloads/gpu-soak/src/main.c:170-247`;
+`payloads/gpu-soak/src/soak.c:72-146`). A single fence timeout is recorded and
+the loop continues; after `max_timeouts` (default 3) it stops, because a GPU
+that times out repeatedly is the fault being hunted (#23).
+
+**Build.**
+
+```bash
+make docker-build
+make docker-shell
+make -C payloads/gpu-soak
+```
+
+**Check the marker first.** `gpu-soak` checks it itself and refuses if present
+(`payloads/gpu-soak/src/main.c:292-297`), but checking before you upload a config
+is cheap:
+
+```bash
+if get /data/ps5-hw-probe/gpu-busy /tmp/gpu-busy 2>/dev/null && [ -s /tmp/gpu-busy ]; then
+    echo "reboot before gpu-soak"
+    exit 1
+fi
+```
+
+**Configure.** Defaults are 30 s, time-bounded (`iterations=0`), fence 2000 ms,
+verify every 100, stop after 3 timeouts, init watchdog 5000 ms, no teardown
+calls (`payloads/gpu-soak/src/config.h:37-45`):
+
+```bash
+cat > /tmp/gpu-soak.conf <<'EOF'
+seconds=30
+iterations=0
+seed=24242
+fence_timeout_ms=2000
+verify_every=100
+max_timeouts=3
+init_timeout_ms=5000
+teardown_call=0
+EOF
+put /data/ps5-hw-probe/gpu-soak.conf /tmp/gpu-soak.conf
+```
+
+**Run and fetch.**
+
+```bash
+truncate_log /data/probe-gpu-soak.log
+tools/run.sh payloads/gpu-soak/gpu-soak.elf --host "$HOST" --out transcripts || true
+wait_log /data/probe-gpu-soak.log /tmp/gpu-soak.log 180
+cat /tmp/gpu-soak.log
+```
+
+**Expected duration.** `seconds` (default 30) plus up to `max_timeouts *
+fence_timeout_ms` (6 s at defaults) plus init; a 180 s deadline covers the
+default. If you set `iterations` non-zero it overrides the time bound
+(`payloads/gpu-soak/src/soak.c:86-99`). There is **no hardware run recorded**
+for this payload (#23).
+
+**Verdicts for this test.**
+
+| verdict | meaning here |
+|---|---|
+| `RESULT: PASS` | no fence timeouts, no submit errors, no verify errors over the configured bound |
+| `RESULT: FAIL n errors` | the sum of timeouts, submit errors and verify errors is non-zero (`payloads/gpu-soak/src/main.c:448-454`). A single timeout still produces FAIL |
+| `RESULT: SKIP ...` | the test did not run: busy marker, AGC modules/entry points missing, allocation refused, init stalled under the watchdog, map failed, or invalid bounds (`payloads/gpu-soak/src/main.c:279-297`, `320-390`, `408-419`) |
+
+**What a PASS does not prove.** It exercises one 1 MiB region and one 8-byte
+marker per iteration, not a large surface and not the whole allocation. It does
+not draw or run shaders, does not exercise GPU reads, and does not test every
+virtual address or every timing. It does prove that the submission/fence path
+can sustain the configured rate for the configured time, which is exactly the
+question `gpu-smoke` cannot answer (`04-delivery-plan.md:69`; #7 comment).
+
+**Lines that matter.**
+
+| line | why |
+|---|---|
+| `config=seconds=... iterations=... seed=... fence_timeout_ms=... verify_every=... max_timeouts=... init_timeout_ms=... teardown_call=...` | what ran (`payloads/gpu-soak/src/main.c:284-290`) |
+| `gpu-busy=set` | the lifecycle guard is active |
+| `watchdog=armed timeout_ms=...` | init has a deadline; `watchdog=arm-failed` means it does not |
+| `agc_init=0x00000000` | init succeeded |
+| `alloc size_mib=... rc=...` | the allocation ladder; a refusal is a SKIP, not a memory fault (`common/gpu-lifecycle.c:107-130`) |
+| `tick elapsed_s=... submits=... timeouts=... max_fence_us=...` | per-second progress |
+| `iter=<n> fence=timeout elapsed_us=...` | a timeout and its iteration number |
+| `iter=<n> verify=mismatch got=... expected=...` | a readback failure |
+| `soak submits=... timeouts=... seconds=... avg_fence_us=... max_fence_us=... subs_per_s=...` | the summary (`payloads/gpu-soak/src/main.c:421-433`) |
+| `gpu-busy=kept reason=fence-timeout` | the stack may be wedged; reboot before the next GPU payload (`payloads/gpu-soak/src/main.c:435-446`) |
+| `RESULT: ...` | the verdict |
+
+### 2.6 `vram-pattern`
+
+**Status: blocked.** The code is merged (#22), but there is no completed
+hardware run. The recorded attempt with `size_mib=8 markers=256` reached
+`gpu-busy=set`, `agc_init=0x00000000`, `alloc`, `surface=map` and `cmd=map`,
+then produced no further records: it stalled inside `sceAgcDriverSubmitDcb`
+(#26). The fix (#27) submits one marker pair per call by default and arms the
+watchdog around every driver call, but **it has not run on hardware** (#27). A
+completed `vram-pattern` transcript is still owed by #9.
+
+**Exercises.** The GPU side of GDDR6: CPU-fill a direct-memory surface with a
+seeded pattern, have the GPU write a distinct 64-bit sentinel into each of many
+evenly-spread marker slots, fence on the last marker, then verify every 8-byte
+word from the CPU so that markers must hold their sentinels, every non-marker
+slot must still hold the CPU pattern, and a GPU write anywhere else is reported
+as a stray write with its offset (`payloads/vram-pattern/src/main.c:1-42`,
+`361-520`; `payloads/vram-pattern/src/vram.c:47-101`). The command buffer is a
+separate allocation so it does not pollute the surface
+(`payloads/vram-pattern/src/main.c:327-359`).
+
+**Build.**
+
+```bash
+make docker-build
+make docker-shell
+make -C payloads/vram-pattern
+```
+
+**Check the marker first.** It checks it itself (`payloads/vram-pattern/src/main.c:224-229`),
+but do not start if it is present:
+
+```bash
+if get /data/ps5-hw-probe/gpu-busy /tmp/gpu-busy 2>/dev/null && [ -s /tmp/gpu-busy ]; then
+    echo "reboot before vram-pattern"
+    exit 1
+fi
+```
+
+**Configure.** Defaults are 64 MiB, 2048 markers, `batch=1`, fence 5000 ms,
+init watchdog 5000 ms and no teardown calls
+(`payloads/vram-pattern/src/config.h:35-42`). Keep `batch=1` until a batch size
+has been validated on hardware: a single call carrying many packets is what
+wedged the stack in #26 (`02-architecture.md:104-108`).
+
+```bash
+cat > /tmp/vram-pattern.conf <<'EOF'
+size_mib=64
+markers=2048
+batch=1
+seed=24242
+fence_timeout_ms=5000
+init_timeout_ms=5000
+teardown_call=0
+EOF
+put /data/ps5-hw-probe/vram-pattern.conf /tmp/vram-pattern.conf
+```
+
+**Run and fetch.**
+
+```bash
+truncate_log /data/probe-vram-pattern.log
+tools/run.sh payloads/vram-pattern/vram-pattern.elf --host "$HOST" --out transcripts || true
+wait_log /data/probe-vram-pattern.log /tmp/vram-pattern.log 600
+cat /tmp/vram-pattern.log
+```
+
+**Expected duration.** Not measured. At defaults the payload makes 2048
+submission calls, one marker pair each; a clean run has never been recorded. A
+stalled call is deadline-covered at `init_timeout_ms` (5 s) and should produce
+`RESULT: SKIP submit stalled` (`02-architecture.md:134-149`;
+`payloads/vram-pattern/src/main.c:437-460`). The 600 s wait is a guard, not an
+expectation.
+
+**Verdicts for this test.**
+
+| verdict | meaning here |
+|---|---|
+| `RESULT: PASS` | the fence completed and every word verified: `markers_ok=markers`, `stray_writes=0`, no submit errors, no timeout (`payloads/vram-pattern/src/main.c:501-560`) |
+| `RESULT: FAIL n errors` | a marker was wrong, a stray write was found, a submit returned an error, or the fence timed out; `bad offset=... expected=... got=... kind=marker` (or `kind=stray`) and the histogram say where (`payloads/vram-pattern/src/vram.c:80-99`) |
+| `RESULT: SKIP ...` | the test did not run: busy marker, modules/entry points missing, allocation or map refused, marker selection failed, or `AGC init stalled` / `submit stalled` from the watchdog (`payloads/vram-pattern/src/main.c:224-305`, `437-460`) |
+
+**What a PASS would not prove.** It would prove GPU writes at 2048 marker slots
+and the absence of stray GPU writes in one allocation, verified by the CPU. It
+would not exercise GPU **reads** of that surface, shaders or draws, sustained
+traffic (`vram-soak`, #10), or every address in the allocation. The crash
+evidence includes GPU read faults as well as write faults
+(`01-evidence.md:49-59`), so a PASS here would not close the whole GPU question
+even after it runs.
+
+**Lines that matter.**
+
+| line | why |
+|---|---|
+| `config=size_mib=... markers=... batch=... seed=... fence_timeout_ms=... init_timeout_ms=... teardown_call=...` | what ran (`payloads/vram-pattern/src/main.c:212-218`) |
+| `gpu-busy=set` | the lifecycle guard is active |
+| `watchdog=armed phase=submit timeout_ms=...` | every driver call has a deadline (`payloads/vram-pattern/src/main.c:437-446`) |
+| `agc_init=0x00000000` | init succeeded |
+| `alloc size_mib=... rc=...` | the allocation ladder (`common/gpu-lifecycle.c:107-130`) |
+| `surface=allocate=...` / `surface=map=...` | the pattern surface exists |
+| `cmd=allocate=...` / `cmd=map=...` | the command buffer exists separately |
+| `submit i=<n> batch=<n> rc=pending` | written before the call; if this is the last line, this is the call that blocked (`payloads/vram-pattern/src/main.c:455-460`) |
+| `submit i=<n> batch=<n> rc=0x...` | the call returned |
+| `fence=ok elapsed_us=...` / `fence=timeout ...` | completion of the last marker (`payloads/vram-pattern/src/main.c:485-499`) |
+| `markers=... size_mib=... submit=... fence_us=... markers_ok=... stray_writes=...` | the summary (`payloads/vram-pattern/src/main.c:506-512`) |
+| `bad offset=... expected=... got=... kind=marker` or `kind=stray` | the failing locations; note `kind` |
+| `stray_hist bucket=... offset=...-... count=...` | a wandering fault or a single region (`payloads/vram-pattern/src/main.c:522-531`) |
+| `gpu-busy=kept reason=fence-timeout` | the stack may be wedged; reboot (`payloads/vram-pattern/src/main.c:546-554`) |
+| `RESULT: ...` | the verdict |
+
+---
+
+## 3. Results so far
+
+Only the runs below are recorded. There is no hardware transcript for
+`hello-log` or `gpu-soak`, and `vram-pattern` has never produced a verdict. Do
+not fill the gaps by assumption.
+
+| test | firmware | date (UTC) | size / parameters | bytes verified | verdict | source |
+|---|---|---|---|---|---|---|
+| `hello-log` | - | - | - | 0 (not a memory test) | **no hardware transcript recorded** | #2; `payloads/hello-log/src/main.c` |
+| `ram-pattern` run 1 | 13.60 | 2026-12-06 | 512 MiB, 4 passes, 4 patterns, seed 24242 | ~8 GiB | **PASS**, 0 mismatches | `01-evidence.md:114-117`; #4 |
+| `ram-pattern` run 2 | 13.60 | 2026-12-06 | 2048 MiB, 2 passes, 4 patterns, seed 24242 | ~16 GiB | **PASS**, 0 mismatches | `01-evidence.md:117`; #4 |
+| `ram-soak` 60 s | 13.60 | 2026-12-06 | 256 MiB, 60 s, `mode=mixed` | 40.8 GB, 648 MiB/s | **PASS**, 0 errors | `01-evidence.md:118`; #5 |
+| `ram-soak` 1 h | 13.60 | 2026-12-06 | 2048 MiB, 3600 s, `mode=all`, `tick_s=60` | 304.9 GB, 141 full passes | **PASS**, 0 errors | `01-evidence.md:119-126`; #19 |
+| `gpu-smoke` | 13.60 | 2026-12-06 | 1 MiB direct, 1 iteration, fence 3000 ms, `value_seed=24242` | 8 B (one 64-bit marker) | **PASS**, fence 15.5 ms | `01-evidence.md:151-167`; #7 |
+| `gpu-soak` | - | - | - | - | **not run on hardware** | #23 |
+| `vram-pattern` | 13.60 | 2026-12-07 | attempt: 8 MiB, 256 markers; stalled inside submit | 0 (no verdict) | **BLOCKED**, no `RESULT:` | #26; #27; `02-architecture.md:116-123` |
+
+The dates are the UTC dates on which the results were recorded in the issue
+comments and commits: #4 (2026-12-06 06:32Z), #7 (2026-12-06 13:29Z), #19
+(2026-12-06 13:08Z) and #26 (2026-12-07 00:46Z).
+The payload log itself has no timestamp (`common/probe.c:54`); `tools/run.sh`
+adds one to its own header (`tools/run.sh:99-108`). The firmware for every
+hardware row is 13.60, as stated in `01-evidence.md:112` and, where a result was
+recorded in an issue comment, in that comment.
+
+The 1-hour run is the one that carries weight: 2 GiB rewritten and re-verified
+through all four patterns 141 times, 304.9 GB verified, no mismatched word
+(`01-evidence.md:121-126`). Its boundary is stated there and matters here: it
+says the cells return what the CPU writes, not that the GPU's page tables are
+sound (`01-evidence.md:128-145`).
+
+`gpu-smoke` is the capability proof, not a stress result: AGC initialised, one
+1 MiB region was allocated and mapped, one `WRITE_DATA` pair fenced in 15.5 ms,
+and the value read back exactly (`01-evidence.md:151-167`). It says nothing
+about sustained submission or a large surface.
+
+---
+
+## 4. Interpreting the matrix
+
+This expands the table in `04-delivery-plan.md:62-72` into what you actually
+see in a log and what to do next. The first column is the observation; the
+second is the implication; the third is the next action.
+
+| observation | what it implicates | what to do next |
+|---|---|---|
+| `ram-pattern`: `pattern=... pass=0`, `mismatch offset=...`; the offsets differ between runs | GDDR6 cells or the memory controller (`04-delivery-plan.md:66`; `02-architecture.md:76-78`) | Save both logs. Re-run with the same seed and size. Offsets that move are corruption; a single mismatch is already a result. Then run a longer `ram-soak` and compare. |
+| `ram-pattern`: the same offset and the same expected/got repeat across runs | a specific failing cell, or a code path that writes there (`04-delivery-plan.md:67`) | Re-run with a different seed and a different allocation size. If the offset tracks the allocation base, suspect the code path; if it stays at the same offset within the region, suspect the cell. Compare `first=` and every `mismatch` line. |
+| `ram-soak`: clean for 60 s but the console or a game still crashes | not a plain CPU-visible memory fault; the GPU path remains (`04-delivery-plan.md:68`) | Keep the clean log as a boundary, not a clean bill of health. Run the GPU tests. Do not conclude that memory is fine (`01-evidence.md:128-145`). |
+| `gpu-smoke`: `iter=0 fence=timeout` and `readback=timeout` | the GPU hang the games hit, reproduced under control (`04-delivery-plan.md:69`; `02-architecture.md:100-102`) | Preserve the log, reboot, and treat it as a positive diagnostic. The payload leaves the mapping allocated on timeout (`payloads/gpu-smoke/src/main.c:341-347`), so do not run another GPU payload in this boot. |
+| `gpu-smoke`: fence completes but `readback=mismatch got=... expected=...` | the GPU wrote the wrong data: memory or the fabric, not scheduling (`04-delivery-plan.md:70`) | Record the two values and the iteration. Reboot and repeat. If it repeats, `vram-pattern` is the next test. Note that the implementation checks one 64-bit marker, not a full surface. |
+| `gpu-soak`: timeouts on the first submissions | the completion path is broken at rest, not only under load (#7 comment) | Compare with `gpu-smoke`. If both fail early, the command/completion path is the fault. Do not hammer it: `max_timeouts` stops the run (`payloads/gpu-soak/src/config.h:42-45`). |
+| `gpu-soak`: thousands of submissions complete, then a timeout | a sustained-traffic fault (#7 comment; `01-evidence.md:173-177`) | Quote the iteration, elapsed time and `max_fence_us`; rebuild and rerun with a longer `seconds`. This is the case the test exists for. |
+| `vram-pattern`: `markers_ok` is less than `markers`, or `stray_writes` is non-zero, while `ram-pattern` passes | the fault is on the GPU side of the memory controller (`04-delivery-plan.md:71`) | Save `bad offset=... kind=marker` or `kind=stray` and the histogram. A bad marker means the GPU did not write what it was told; a stray write means it wrote where it was not told. That difference is diagnostic. |
+| `vram-pattern`: `fence=timeout` | the submission did not complete; this is not yet a data verdict | Reboot. The marker is kept (`gpu-busy=kept`), so the next run will refuse until the console is power-cycled (`payloads/vram-pattern/src/main.c:546-554`). |
+| every test clean, repeatedly | the fault is above the memory layer: driver, firmware or a title-specific path (`04-delivery-plan.md:72-77`) | Read the all-tests-pass subsection below before writing a conclusion. |
+
+### 4.1 Which pattern failed
+
+The four patterns are not interchangeable; each is aimed at a different failure
+(`02-architecture.md:51-58`; `configs/README.md:25-31`).
+
+| pattern | what it is designed to catch | first thing to check |
+|---|---|---|
+| `address-in-address` | aliasing, a stuck address bit, a swapped line | whether the bad word reads back as another word's address |
+| `walking-ones` | a stuck data bit or a shorted lane | whether the bad bit position is stable |
+| `prng` | random single-bit flips under sustained traffic | whether the offset moves between runs |
+| `block-xor` | coupling between adjacent cells | whether the bad offsets are adjacent within a 64 B block |
+
+`first=` and `mismatch offset=` are offsets **within the allocation**, not
+physical addresses (`payloads/ram-pattern/src/main.c:130-139`;
+`payloads/vram-pattern/src/vram.c:58-99`). Do not compare an offset from a
+512 MiB run with one from a 2 GiB run as if they were the same address.
+
+### 4.2 The all-tests-pass case
+
+`04-delivery-plan.md:72-77` already gives the honest answer: if every test is
+clean repeatedly, the hardware passes these component tests and the failure
+lives in the driver, firmware or a title-specific path. That is a different
+repair conversation from "replace the board". Three qualifications matter before
+anyone writes that conclusion:
+
+1. **"Every test" is not true yet.** `vram-pattern` has no completed hardware
+   run (#26, #27) and `vram-soak` is still open (#10). Today the accurate
+   statement is: CPU-side memory passes (`ram-pattern`, `ram-soak`) and one GPU
+   submission passes (`gpu-smoke`); GPU-side memory is untested. Do not promote
+   that to "all tests pass".
+2. **The coverage is bounded even when every test passes.** The recorded memory
+   runs own 2 GiB, 12.5% of a 16 GiB console (`configs/README.md:38-46`); they
+   repeat one allocation rather than covering every address. `vram-pattern`
+   writes and the CPU verifies; it does not exercise the GPU read path that the
+   page-fault evidence also shows (`01-evidence.md:49-59`). None of the tests
+   draws or runs a shader.
+3. **A clean matrix is a negative result for these tests, not a positive
+   diagnosis.** It does not prove the console is healthy, does not identify a
+   replaceable part, and does not justify repasting: thermal and power were
+   already ruled out by the measurements in `01-evidence.md:22` and `81-97`.
+   A console that still crashes with a clean matrix is telling you the fault is
+   not a plain CPU-visible memory fault and not a single-submission GPU hang;
+   the next evidence to collect is a real crash with `klogsrv` and the exporter,
+   not another repetition of the same test.
+
+If all tests pass but the console still crashes, the honest conclusion is:
+**these component tests pass; the failure is above the layer they measure.** It
+is not "the hardware is fine".
+
+---
+
+## 5. When the console hangs during a test
+
+The console is allowed to hang. These payloads exercise the failing component,
+so a hang is data, not an anomaly (`02-architecture.md:208-229`). What matters
+is that you preserve the evidence before you power-cycle and that you do not
+convert one hang into several by retrying (`02-architecture.md:219-224`).
+
+### 5.1 Before touching the power button
+
+1. **Stop and record.** Note the time, the test, the config (especially
+   `size_mib`, `seconds`, `mode`, `batch`, seed), the last line in the log, and
+   whether a `RESULT:` line exists.
+2. **Try to fetch the log immediately.** FTP may still answer even when the
+   loader or GPU is wedged; `ps5-status.sh` treats the ports separately
+   (`tools/ps5-status.sh:52-95`). Fetch the exact path from the test section.
+3. **Check the GPU marker.** `get /data/ps5-hw-probe/gpu-busy /tmp/gpu-busy`
+   and test `-s /tmp/gpu-busy`. Presence means a GPU payload did not complete a
+   clean teardown (`common/gpu.c:63-76`).
+4. **Save any live kernel log.** If `klogsrv` was already streaming on 3232,
+   keep the tail. The useful lines name the exception, for example
+   `0xa0d0c00c` (`GPU_FAULT_SUSPENDPOINT_TIMEOUT_IN_RUN_ASYNC`), `0xa0d0c00d`,
+   `0xa0d0c005` (`GPU_FAULT_PAGE_FAULT_ASYNC`), `SIGSEGV`, or
+   `suspendPoint() is not called for 45 seconds`
+   (`01-evidence.md:20-34`; `06-investigation-log.md:56-75`). Do not start a new
+   capture after the freeze and pretend it is the fault.
+5. **Save the exporter's last pre-fault sample** if it was running. The rail
+   power collapse happens *after* the fault; it is the load disappearing, not
+   the cause (`01-evidence.md:79-85`; `06-investigation-log.md:104-117`).
+6. **Note the crash mode** if you can see it: a dialog and a live console is
+   Mode A; a locked screen requiring the power button is Mode B
+   (`01-evidence.md:8-14`). In Mode B the southbridge records the reset
+   (`80C00140`), not the fault (`06-investigation-log.md:21-40`).
+7. **Do not retry.** A silent console most likely needs a power cycle, and a
+   retry hides the event (`02-architecture.md:219-224`).
+
+### 5.2 What survives
+
+| thing | survives? | why |
+|---|---|---|
+| records already written | yes | `probe_record()` flushes every line (`common/probe.c:64-80`) |
+| the verdict, if it was reached | yes | `probe_result()` writes it, flushes, `fsync`s and closes (`common/probe.c:82-115`) |
+| `tools/run.sh` transcript header | yes | host, port, ELF, size, sha256, status and timestamp are written before the send (`tools/run.sh:99-108`) |
+| the `gpu-busy` marker | yes, if a GPU payload did not tear down | it is written before the first AGC call and removed only after a clean teardown (`02-architecture.md:127-133`; `common/gpu.c:63-85`) |
+| kernel log | only if it was being streamed or the ring still holds the tail | `klogsrv` is a ring buffer, not a persistent file (`06-investigation-log.md:56-58`) |
+| coredumps | only if a capture was already running | they are deleted within seconds; a later directory walk sees stale dirents, not the files (`06-investigation-log.md:228-239`) |
+| the previous run's log | **no** | at this commit `probe_open()` uses `O_TRUNC` (`common/probe.c:41`), despite `02-architecture.md:196-197` saying `O_APPEND`. Save each log before the next run |
+
+The "previous log does not survive" point is the one that bites in practice. A
+second run of the same payload overwrites the first run's file. Copy it out
+before you rebuild or retry.
+
+### 5.3 What must be cleared
+
+- **The wedged graphics stack: a power cycle.** There is no in-payload reset
+  that the project trusts, which is why the rule is one GPU payload per boot
+  (`02-architecture.md:173-176`).
+- **The `gpu-busy` marker.** After the reboot, check it again. A clean run
+  clears it (`common/gpu.c:78-85`); an empty file counts as absent
+  (`common/gpu.c:49-61`). If it is still present on a freshly rebooted console
+  and you are certain the stack is fresh, emptying it is safe, but do that only
+  after the reboot: deleting it while the stack is wedged defeats the guard.
+- **The old log.** Truncate the target log before the next send, or at least
+  save it first; `probe_open()` would truncate it anyway
+  (`common/probe.c:41`).
+- **One variable at a time.** Keep the config that hung and change one key per
+  attempt. If you change size, seed and timeout together, you cannot tell which
+  one mattered.
+- **Do not clear the kernel log or the southbridge errlog until you have saved
+  the tail you need.** The southbridge errlog is a separate instrument and must
+  be cleared before you read it, or you are reading your own resets
+  (`06-investigation-log.md:38-40`, `207-208`).
+
+### 5.4 Wedged driver or failed test?
+
+| what you see | what it means | what to do |
+|---|---|---|
+| `RESULT: SKIP graphics stack previously wedged; reboot the console` | the previous GPU run left the marker; this run refused before touching AGC (`payloads/gpu-soak/src/main.c:292-297`; `payloads/vram-pattern/src/main.c:224-229`) | Reboot, check the marker, rerun. Nothing was measured. |
+| `RESULT: SKIP AGC init stalled` | the watchdog fired because `sceAgcInit` did not return within `init_timeout_ms`; the process `_exit(3)`d (`02-architecture.md:136-149`; `common/gpu-lifecycle.c:51-67`) | The stack is wedged. Reboot. Do not treat it as a memory failure. |
+| `RESULT: SKIP submit stalled` | the watchdog fired inside `sceAgcDriverSubmitDcb`; the last `submit i=... rc=pending` names the call (`payloads/vram-pattern/src/main.c:437-460`) | The stack is wedged. Reboot. |
+| `RESULT: FAIL n errors` with a full set of records | the test ran and measured something: a mismatch, a submit error, a fence timeout, or a verify error | This is a test result. Preserve it and interpret it with section 4. Reboot only if the test says a submission may still be in flight (a fence timeout) or if a GPU payload was involved. |
+| no `RESULT:` and the marker is present | the process or console died before a verdict; the stack is marked wedged | Reboot. The last record names how far it got. |
+| no `RESULT:` and the marker is absent | it died before the marker (config, module load) or the whole console froze | Check the kernel log. Reboot and investigate the last record; this is not a `SKIP` because no verdict was written. |
+| `run.sh` prints `UNKNOWN (console stopped responding)` | no `RESULT:` arrived on the loader socket | Check the log file before believing this: stdout is not relayed (`02-architecture.md:180-186`), so this is the normal message for a healthy payload. It only means the socket produced no verdict. |
+
+The distinction that matters: a `SKIP` with `wedged` or `stalled` is a
+**lifecycle refusal** - the test deliberately did not run because the driver
+might be unsafe. A `FAIL` is a **measurement** - the test ran and found
+something. Do not report a wedge as a hardware failure, and do not report a
+failure as a wedge.
+
+---
+
+## 6. Reproducing a reported result
+
+A transcript is only useful if it names its builder. `03-conventions.md:99-107`
+requires three things, and this runbook adds the config and ELF identity needed
+to replay the run.
+
+| thing | how to capture it | why it matters |
+|---|---|---|
+| builder | `make docker-info` prints the clang/lld/SDK state baked into the image (`docker/Dockerfile:55-60`); also record the image digest, for example with `docker images --digests ps5-hw-probe-build`. For a host build, `clang --version`. | a host clang 23 build is `UNIX - FreeBSD`, entry `0x0`; the container's clang 18 build is `UNIX - System V`, entry `0x64`, and only the latter resembles a published payload (`03-conventions.md:84-97`) |
+| SDK release | the release zip or tag you installed, from `PS5_SDK_URL` at image build time (`docker/Dockerfile:44-46`) or the URL used for the `~/ps5build` install (`03-conventions.md:74-78`) | `make docker-info` only says `sdk: present` (`docker/Dockerfile:55-60`); it does not name the release, so record it yourself |
+| firmware | the console's system software version; every hardware result here is 13.60 (`01-evidence.md:112`) | a verdict compared across firmware without it is meaningless (`03-conventions.md:99-107`; `02-architecture.md:237`) |
+
+Also record:
+
+- the ELF path and `sha256` (`tools/run.sh:99-108`);
+- the config keys actually used and the seed; every payload prints them
+  (`payloads/ram-pattern/src/main.c:70-72`;
+  `payloads/ram-soak/src/main.c:74-78`;
+  `payloads/gpu-smoke/src/main.c:180-183`;
+  `payloads/gpu-soak/src/main.c:284-290`;
+  `payloads/vram-pattern/src/main.c:212-218`);
+- the host address and the date/time.
+
+A transcript header that can be reproduced looks like this:
+
+```text
+builder: ps5-hw-probe-build, image sha256:..., clang 18.1.8, lld 18.1.8
+sdk: ps5-payload-sdk <release tag or zip URL>
+firmware: 13.60
+elf: payloads/ram-pattern/ram-pattern.elf sha256=...
+config: size_mib=2048 passes=2 seed=24242
+host: 192.168.8.170
+timestamp: 2026-12-06T...
+result: RESULT: PASS
+```
+
+**Two gaps in the current tooling, so you are not surprised.** The payload's
+header line is `probe=<name> version=<semver>` only (`common/probe.c:54`); it
+does not write `fw=` even though the output contract shows one
+(`03-conventions.md:126`). `tools/run.sh` writes host, port, ELF, size, sha256,
+status and timestamp, but not the builder, SDK release or firmware
+(`tools/run.sh:99-108`), although `03-conventions.md:107` says it does. Attach
+the three identifiers by hand to every transcript until that changes. If you
+cannot name them, the result is not reproducible.
+
+When comparing runs, compare within one firmware version first; then compare the
+same builder, the same config and the same seed. The `first=` and `offset=`
+values are offsets within the allocation, not physical addresses
+(`payloads/ram-pattern/src/main.c:130-139`), so a different allocation size
+changes what the same offset means. A run with a different seed is a different
+run; the seed is printed so it can be replayed (`00-brief.md:34`).
+
+---
+
+## 7. What this runbook does not cover
+
+- **`vram-soak`.** It is still open (#10) and has no implementation in this
+  tree that this runbook can document. The delivery plan lists it as the last
+  M4 test (`04-delivery-plan.md:29`; `README.md:67`).
+- **Drawing and shaders.** None of the current tests compile or run a shader;
+  `gpu-smoke` and `gpu-soak` submit `WRITE_DATA` packets only
+  (`02-architecture.md:104-112`; #7). A shader test would need
+  `amdllpc -gfxip=10.1.3` and is out of scope here.
+- **Repair advice.** This document interprets tests; it does not decide whether
+  to open the console or replace a part. The thermal and power evidence in
+  `01-evidence.md` is the input to that decision, not this runbook.
