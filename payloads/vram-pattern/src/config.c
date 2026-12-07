@@ -144,6 +144,19 @@ static unsigned clamp_teardown_call(unsigned long long v)
                : (unsigned)v;
 }
 
+static int parse_log_mode(const char *s, const char *end, probe_log_mode *out)
+{
+    if (key_matches(s, end, "append")) {
+        *out = PROBE_LOG_MODE_APPEND;
+        return 0;
+    }
+    if (key_matches(s, end, "truncate")) {
+        *out = PROBE_LOG_MODE_TRUNCATE;
+        return 0;
+    }
+    return -1;
+}
+
 void vram_config_init(vram_config *cfg)
 {
     cfg->requested_size_mib = VRAM_CONFIG_DEFAULT_SIZE_MIB;
@@ -156,6 +169,7 @@ void vram_config_init(vram_config *cfg)
     cfg->fence_timeout_ms = VRAM_CONFIG_DEFAULT_FENCE_TIMEOUT_MS;
     cfg->init_timeout_ms = VRAM_CONFIG_DEFAULT_INIT_TIMEOUT_MS;
     cfg->teardown_call = VRAM_CONFIG_DEFAULT_TEARDOWN_CALL;
+    cfg->log_mode = VRAM_CONFIG_DEFAULT_LOG_MODE;
 }
 
 int vram_config_parse_line(vram_config *cfg, const char *line, size_t len)
@@ -243,6 +257,12 @@ int vram_config_parse_line(vram_config *cfg, const char *line, size_t len)
             return -1;
         }
         cfg->teardown_call = clamp_teardown_call(v);
+        return 0;
+    }
+    if (key_matches(p, key_end, "log_mode")) {
+        if (parse_log_mode(val, val_end, &cfg->log_mode) != 0) {
+            return -1;
+        }
         return 0;
     }
     return 0; /* unknown key */

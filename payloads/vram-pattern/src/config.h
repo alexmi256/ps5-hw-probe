@@ -25,6 +25,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "../../../common/probe.h"
+
 /* Clamp bounds. A value outside these is pulled back to the boundary. */
 #define VRAM_CONFIG_SIZE_MIB_MIN 1u
 #define VRAM_CONFIG_SIZE_MIB_MAX 64u
@@ -60,6 +62,14 @@
 #define VRAM_CONFIG_DEFAULT_INIT_TIMEOUT_MS 5000u
 #define VRAM_CONFIG_DEFAULT_TEARDOWN_CALL 0u
 
+/*
+ * log_mode defaults to append, preserving the #31 decision; the vram-soak
+ * profiles and tools/vram-burn-in.sh choose truncate so each long GPU run
+ * starts from a clean file. Truncation happens once at open and keeps the
+ * runner's trailing run= marker, so the file still identifies its own run.
+ */
+#define VRAM_CONFIG_DEFAULT_LOG_MODE PROBE_LOG_MODE_APPEND
+
 typedef struct {
     uint64_t requested_size_mib; /* size_mib as written, before clamping */
     size_t size_mib;         /* effective allocation request, MiB */
@@ -71,6 +81,7 @@ typedef struct {
     unsigned fence_timeout_ms; /* completion-marker poll deadline, ms */
     unsigned init_timeout_ms;  /* AGC init watchdog deadline, ms */
     unsigned teardown_call;  /* 1 = actually call the AGC teardown symbols */
+    probe_log_mode log_mode; /* append (default) or truncate at open */
 } vram_config;
 
 /* Reset `cfg` to the defaults. */
@@ -94,7 +105,8 @@ void vram_config_init(vram_config *cfg);
  * VRAM_CONFIG_FENCE_TIMEOUT_MS_MAX]; init_timeout_ms is clamped to
  * [VRAM_CONFIG_INIT_TIMEOUT_MS_MIN, VRAM_CONFIG_INIT_TIMEOUT_MS_MAX];
  * teardown_call is clamped to [VRAM_CONFIG_TEARDOWN_CALL_MIN,
- * VRAM_CONFIG_TEARDOWN_CALL_MAX]; the seed accepts any uint64_t.
+ * VRAM_CONFIG_TEARDOWN_CALL_MAX]; log_mode accepts only append|truncate; the
+ * seed accepts any uint64_t.
  */
 int vram_config_parse_line(vram_config *cfg, const char *line, size_t len);
 

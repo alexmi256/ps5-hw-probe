@@ -42,6 +42,21 @@ a cell can read back correctly for a thousand sweeps and flip on the thousand
 and first. The 1-hour profile is the minimum for a credible clean run; the
 8-hour profile is the deliberate long run.
 
+## Run identity and `log_mode`
+
+Every profile in this directory sets `log_mode=truncate`: the payload starts
+from a clean file so one run's records are not mixed with the last run's. The
+runner appends a `run=<epoch>-<pid> profile=... size_mib=... seconds=...` line
+before launching, and truncate keeps that trailing marker, so the fresh file
+still names its run. Omit the key (or set `log_mode=append`) for a direct send
+where keeping the previous run matters; `append` is the payload default.
+
+The runner searches for `RESULT:` only after its own marker. If the newest
+marker has no verdict and its `seconds` plus a 120 s margin has not elapsed,
+`tools/burn-in.sh` and `tools/vram-burn-in.sh` refuse with exit 75; `--force`
+starts anyway and says that the in-flight verdict may be lost. See
+`docs/03-conventions.md` and section 1.6 of `docs/08-runbook.md`.
+
 ## What `mode=all` does
 
 `mode=all` cycles the four patterns continuously, one full pass each, in this

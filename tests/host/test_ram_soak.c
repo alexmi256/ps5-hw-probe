@@ -256,6 +256,8 @@ static void test_config_defaults(void)
     CHECK(cfg.tick_s == 1u, "default tick_s %u, want 1", cfg.tick_s);
     CHECK(cfg.seed == 24242ull, "default seed %llu, want 24242",
           (unsigned long long)cfg.seed);
+    CHECK(cfg.log_mode == PROBE_LOG_MODE_APPEND,
+          "default log_mode is not append (the #31 decision)");
 }
 
 static void test_config_parse(void)
@@ -277,12 +279,23 @@ static void test_config_parse(void)
           "tick_s=60 rejected");
     CHECK(soak_config_parse_line(&cfg, "seed=999", strlen("seed=999")) == 0,
           "seed=999 rejected");
+    CHECK(soak_config_parse_line(&cfg, "log_mode=truncate",
+                                 strlen("log_mode=truncate")) == 0,
+          "log_mode=truncate rejected");
     CHECK(cfg.size_mib == 1024u, "size_mib %zu, want 1024", cfg.size_mib);
     CHECK(cfg.seconds == 120u, "seconds %u, want 120", cfg.seconds);
     CHECK(cfg.mode == SOAK_MODE_RANDOM, "mode not random");
     CHECK(cfg.tick_s == 60u, "tick_s %u, want 60", cfg.tick_s);
     CHECK(cfg.seed == 999ull, "seed %llu, want 999",
           (unsigned long long)cfg.seed);
+    CHECK(cfg.log_mode == PROBE_LOG_MODE_TRUNCATE,
+          "log_mode=truncate did not put the parser in truncate mode");
+
+    CHECK(soak_config_parse_line(&cfg, "log_mode=append",
+                                 strlen("log_mode=append")) == 0,
+          "log_mode=append rejected");
+    CHECK(cfg.log_mode == PROBE_LOG_MODE_APPEND,
+          "log_mode=append did not put the parser in append mode");
 
     CHECK(soak_config_parse_line(&cfg, "mode=sequential",
                                  strlen("mode=sequential")) == 0,
@@ -309,6 +322,9 @@ static void test_config_rejects(void)
         "tick_s=abc",
         "seed=",
         "seed=12x",
+        "log_mode=truncated",
+        "log_mode=",
+        "log_mode=rewrite",
     };
     soak_config cfg;
     size_t i;
@@ -320,7 +336,7 @@ static void test_config_rejects(void)
     }
     CHECK(cfg.size_mib == 256u && cfg.seconds == 60u &&
           cfg.mode == SOAK_MODE_MIXED && cfg.tick_s == 1u &&
-          cfg.seed == 24242ull,
+          cfg.seed == 24242ull && cfg.log_mode == PROBE_LOG_MODE_APPEND,
           "rejection changed a field");
 }
 
@@ -378,6 +394,7 @@ static void test_config_load(void)
         "mode=all\n"
         "tick_s=15\n"
         "seed=4242\n"
+        "log_mode=truncate\n"
         "mode=sideways\n";
     int fd = mkstemp(tmpl);
     FILE *f;
@@ -409,6 +426,8 @@ static void test_config_load(void)
     CHECK(cfg.tick_s == 15u, "tick_s %u, want 15", cfg.tick_s);
     CHECK(cfg.seed == 4242ull, "seed %llu, want 4242",
           (unsigned long long)cfg.seed);
+    CHECK(cfg.log_mode == PROBE_LOG_MODE_TRUNCATE,
+          "loaded log_mode is not truncate");
 
     unlink(tmpl);
 }

@@ -20,15 +20,30 @@
  * reachable. A payload that wants a fresh file may ask for PROBE_LOG_TRUNCATE,
  * which truncates once at the start of the run. Either decision is recorded in
  * a "log=append path=..." or "log=truncated path=..." line.
+ *
+ * Truncate removes earlier runs, not the identity of the run that is starting.
+ * A runner such as tools/burn-in.sh appends a "run=<epoch>-<pid> profile=...
+ * size_mib=... seconds=..." marker before launching, and probe_open_flags()
+ * keeps the last such marker when it truncates. The file therefore still names
+ * its own run, which is what lets the runner refuse a second overlapping run.
  */
 #define PROBE_LOG_APPEND 0u
 #define PROBE_LOG_TRUNCATE 1u
+
+/* The config-file spelling of the same choice: log_mode=append|truncate. */
+typedef enum {
+    PROBE_LOG_MODE_APPEND = 0,
+    PROBE_LOG_MODE_TRUNCATE = 1
+} probe_log_mode;
 
 /*
  * Open the probe's log file and write the header records, flushed immediately:
  *
  *   probe=<name> version=<version>
  *   log=append|truncated path=<resolved path>
+ *   run=<epoch>-<pid> profile=... size_mib=... seconds=...   (truncate only,
+ *                                                             when the runner
+ *                                                             left a marker)
  *
  * The path is "/data/probe-<name>.log" unless probe_set_path() overrode it.
  * probe_open() is the same call with PROBE_LOG_APPEND, so an existing log is
@@ -37,6 +52,12 @@
  */
 int probe_open(const char *name, const char *version);
 int probe_open_flags(const char *name, const char *version, unsigned flags);
+
+/* probe_open_flags() with a config-file mode instead of raw bits. */
+int probe_open_mode(const char *name, const char *version, probe_log_mode mode);
+
+/* "append" or "truncate": the config-file spelling, for a config record. */
+const char *probe_log_mode_name(probe_log_mode mode);
 
 /*
  * The log path resolved by the last probe_open()/probe_open_flags() call, or

@@ -82,6 +82,19 @@ static int parse_mode(const char *s, const char *end, soak_mode *out)
     return -1;
 }
 
+static int parse_log_mode(const char *s, const char *end, probe_log_mode *out)
+{
+    if (key_matches(s, end, "append")) {
+        *out = PROBE_LOG_MODE_APPEND;
+        return 0;
+    }
+    if (key_matches(s, end, "truncate")) {
+        *out = PROBE_LOG_MODE_TRUNCATE;
+        return 0;
+    }
+    return -1;
+}
+
 static size_t clamp_size_mib(unsigned long long v)
 {
     if (v < SOAK_CONFIG_SIZE_MIB_MIN) {
@@ -122,6 +135,7 @@ void soak_config_init(soak_config *cfg)
     cfg->mode = SOAK_CONFIG_DEFAULT_MODE;
     cfg->tick_s = SOAK_CONFIG_DEFAULT_TICK_S;
     cfg->seed = SOAK_CONFIG_DEFAULT_SEED;
+    cfg->log_mode = SOAK_CONFIG_DEFAULT_LOG_MODE;
 }
 
 int soak_config_parse_line(soak_config *cfg, const char *line, size_t len)
@@ -181,6 +195,12 @@ int soak_config_parse_line(soak_config *cfg, const char *line, size_t len)
             return -1;
         }
         cfg->seed = (uint64_t)v;
+        return 0;
+    }
+    if (key_matches(p, key_end, "log_mode")) {
+        if (parse_log_mode(val, val_end, &cfg->log_mode) != 0) {
+            return -1;
+        }
         return 0;
     }
     return 0; /* unknown key */

@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <string.h>
 #include <unistd.h>
 
 /*
@@ -18,6 +19,49 @@ static FILE *g_file = NULL;
 static int g_fd = -1;
 static const char *g_path = NULL;
 static char g_resolved[256];
+
+/* A run marker line is short (an id, a config path and two integers). */
+#define PROBE_RUN_MARKER_MAX 512
+
+/*
+ * Remember the "run=..." line that ends an existing log. Truncate mode uses
+ * this to keep the identity of the run that is starting while discarding every
+ * earlier record: tools/burn-in.sh appends its marker as the last line just
+ * before launching, and O_TRUNC would otherwise erase it. A marker followed by
+ * records belongs to an older, unfinished run and is not kept, so an operator's
+ * manual truncating send cannot inherit a stale identity. Best effort: an
+ * unreadable file simply means nothing is preserved.
+ */
+static void read_last_run_marker(const char *path, char *out, size_t cap)
+{
+    FILE *f;
+    char line[PROBE_RUN_MARKER_MAX];
+
+    out[0] = '\0';
+    f = fopen(path, "r");
+    if (f == NULL) {
+        return;
+    }
+    while (fgets(line, sizeof line, f) != NULL) {
+        size_t n;
+
+        n = strlen(line);
+        while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) {
+            n--;
+        }
+        if (n == 0) {
+            continue; /* blank line: the marker is still the last record */
+        }
+        if (strncmp(line, "run=", 4) == 0 && n < cap) {
+            memcpy(out, line, n);
+            out[n] = '\0';
+        } else {
+            /* Any other record after the marker makes it stale. */
+            out[0] = '\0';
+        }
+    }
+    fclose(f);
+}
 
 void probe_set_path(const char *path)
 {
@@ -38,15 +82,31 @@ int probe_open(const char *name, const char *version)
     return probe_open_flags(name, version, PROBE_LOG_APPEND);
 }
 
+int probe_open_mode(const char *name, const char *version, probe_log_mode mode)
+{
+    return probe_open_flags(name, version,
+                            mode == PROBE_LOG_MODE_TRUNCATE
+                                ? PROBE_LOG_TRUNCATE
+                                : PROBE_LOG_APPEND);
+}
+
+const char *probe_log_mode_name(probe_log_mode mode)
+{
+    return mode == PROBE_LOG_MODE_TRUNCATE ? "truncate" : "append";
+}
+
 int probe_open_flags(const char *name, const char *version, unsigned flags)
 {
     const int truncate = (flags & PROBE_LOG_TRUNCATE) != 0u;
     const int oflags = O_WRONLY | O_CREAT |
                        (truncate ? O_TRUNC : O_APPEND);
     const char *mode = truncate ? "w" : "a";
+    char run_marker[PROBE_RUN_MARKER_MAX];
     int fd;
     FILE *f;
     int n;
+
+    run_marker[0] = '\0';
 
     if (g_path != NULL) {
         n = snprintf(g_resolved, sizeof g_resolved, "%s", g_path);
@@ -57,6 +117,11 @@ int probe_open_flags(const char *name, const char *version, unsigned flags)
     if (n < 0 || (size_t)n >= sizeof g_resolved) {
         g_resolved[0] = '\0';
         return -1;
+    }
+
+    /* Read before O_TRUNC: the runner's marker names this run. */
+    if (truncate) {
+        read_last_run_marker(g_resolved, run_marker, sizeof run_marker);
     }
 
     fd = open(g_resolved, oflags, 0666);
@@ -75,6 +140,8 @@ int probe_open_flags(const char *name, const char *version, unsigned flags)
     if (fprintf(g_file, "probe=%s version=%s\n", name, version) < 0 ||
         fprintf(g_file, "log=%s path=%s\n", truncate ? "truncated" : "append",
                 g_resolved) < 0 ||
+        (run_marker[0] != '\0' &&
+         fprintf(g_file, "%s\n", run_marker) < 0) ||
         fflush(g_file) != 0) {
         fclose(g_file);
         g_file = NULL;

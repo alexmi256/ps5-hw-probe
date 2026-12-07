@@ -139,12 +139,15 @@ stalled driver call or a hard freeze also leaves it set.
 4. **Build in the reference container.** A host build with clang 23 produces a
    different ELF (OS/ABI FreeBSD, entry `0x0`) and is for iteration only
    (`03-conventions.md:84-97`).
-5. **Decide append or truncate before sending.** `probe_open()` now appends, so
-   a rerun keeps the previous records and the log is not the first casualty of a
-   mistake. `tools/burn-in.sh` deliberately truncates the target log before it
-   starts so its poll cannot read a stale `RESULT:`; do the same by hand only
-   when you want a single-run file. A payload can also request a fresh file with
-   `probe_open_flags(..., PROBE_LOG_TRUNCATE)`.
+5. **Decide append or truncate before sending.** `probe_open()` appends by
+   default, so a rerun keeps the previous records and the log is not the first
+   casualty of a mistake. A payload can ask for a fresh file with
+   `log_mode=truncate` in its config (or `probe_open_flags(...,
+   PROBE_LOG_TRUNCATE)`), which truncates once at open and records
+   `log=truncated`. The burn-in profiles set `log_mode=truncate`, and their
+   runners append a run marker before launching; see section 1.6. Doing it by
+   hand is fine when you want a single-run file, but an append-mode log is the
+   safer default because a hang is exactly when the earlier records matter.
 6. **Send, wait for `RESULT:`, fetch the log.** Do not rely on the loader socket.
 7. **Save the transcript.** The payload log has no timestamp; `tools/run.sh`
    writes one into its own header along with the builder, SDK and firmware.
@@ -236,6 +239,60 @@ Upload a config with `put`, for example:
 ```bash
 put /data/ps5-hw-probe/ram-pattern.conf /tmp/ram-pattern.conf
 ```
+
+### 1.6 Run markers, log mode and the overlap refusal
+
+A long run appends an identity line to its log before the payload starts:
+
+```text
+run=<epoch>-<pid> profile=<path> size_mib=<n> seconds=<n>
+```
+
+The lines after that marker, up to the next `run=` line, are that run's block.
+`tools/burn-in.sh` and `tools/vram-burn-in.sh` look for `RESULT:` only inside
+their own block, so an older verdict in an append-mode file cannot satisfy them
+and a later run's records cannot bury the answer (#41). Do the same when reading
+a log by hand: find the `run=` line you care about before quoting a `RESULT:`.
+
+`log_mode` in a burn-in config controls the payload's side of the file:
+
+| `log_mode` | what the payload does | when |
+|---|---|---|
+| `append` (default) | opens with `O_APPEND`; earlier runs survive and the header says `log=append` | a direct send, and the general rule from #31: a hang keeps what was written before it |
+| `truncate` | truncates once at open; the header says `log=truncated` | the long burn-in profiles, so each run starts from a clean file |
+
+Truncate does not erase a trailing `run=` marker: the payload keeps it, so the
+fresh file still identifies the run that just started. The default is `append`
+because the previous log is evidence, and a runner can always delimit its own
+block without destroying it.
+
+Before launching, the scripts fetch the log and look at its newest marker. If
+that marker has no `RESULT:` after it and the run's own `seconds` plus a 120 s
+margin has not fully elapsed, they refuse and exit `75`:
+
+```text
+burn-in.sh: refusing to start: a run is still in flight
+burn-in.sh:   run=1700000000-1234 profile=configs/ram-soak-1h.conf size_mib=2048 seconds=3600
+burn-in.sh:   no RESULT after that marker; only 100s of its 3600s + 120s margin has elapsed
+burn-in.sh: --force starts anyway: the two runs share one console and one log,
+burn-in.sh: and starting now may overwrite or lose the in-flight verdict.
+```
+
+`--force` is for the deliberate case; it starts the second run anyway, and the
+in-flight verdict may be overwritten or lost. Once the window has fully elapsed
+(a run that hung long ago), a new run proceeds without `--force`.
+
+Two console-free modes exist for inspecting a saved log:
+
+```bash
+tools/burn-in.sh --check-log /tmp/probe-ram-soak.log --now 1700000100
+tools/burn-in.sh --check-log /tmp/probe-ram-soak.log --now 1700000100 --force
+tools/burn-in.sh configs/ram-soak-1h.conf --dry-run
+```
+
+`--check-log` runs the overlap check and exits `0` or `75`; `--dry-run` prints
+the effective config, including `log_mode`, without uploading anything. Both
+are what the host test exercises without a console.
 
 ---
 
@@ -418,10 +475,11 @@ tools/burn-in.sh configs/ram-soak-1h.conf --host "$HOST"
 ```
 
 `tools/burn-in.sh` uploads the profile to `/data/ps5-hw-probe/ram-soak.conf`,
-truncates `/data/probe-ram-soak.log`, sends the ELF, polls the log, and captures
-the verdict and log path (`tools/burn-in.sh:195-267`). It uses the FTP method
-above and never retries a silent console (`tools/burn-in.sh:162-191`,
-`216-252`).
+appends its `run=` marker to `/data/probe-ram-soak.log`, sends the ELF, polls
+the log, and captures the verdict and log path (`tools/burn-in.sh`). The profile
+sets `log_mode=truncate`, so the payload starts a clean file and keeps the
+marker; the script reads `RESULT:` only inside its own block (section 1.6). It
+uses the FTP method above and never retries a silent console.
 
 **Expected duration.** The configured `seconds` plus at most 120 s of margin
 (`tools/burn-in.sh:216-219`): a 60 s run finishes within about 3 minutes of
@@ -702,8 +760,12 @@ put /data/ps5-hw-probe/vram-pattern.conf /tmp/vram-pattern.conf
 ```
 
 For a long run, use `tools/vram-burn-in.sh configs/vram-soak-1h.conf` or
-`configs/vram-soak-8h.conf`; it uploads the profile, launches the payload,
-prints ticks and checks the final `RESULT:` line and transcript header.
+`configs/vram-soak-8h.conf`; it uploads the profile, appends a run marker,
+launches the payload, prints ticks, and checks the final `RESULT:` line and
+transcript header inside its own run block. The profiles set
+`log_mode=truncate`, so each run starts clean while the marker keeps it
+identifiable; a second run is refused until the first has a verdict or its
+`seconds` plus margin has elapsed (section 1.6).
 
 **Run and fetch.**
 
@@ -915,7 +977,7 @@ convert one hang into several by retrying (`02-architecture.md:219-224`).
 | the `gpu-busy` marker | yes, if a GPU payload did not tear down | it is written before the first AGC call and removed only after a clean teardown (`02-architecture.md:127-133`; `common/gpu.c:63-85`) |
 | kernel log | only if it was being streamed or the ring still holds the tail | `klogsrv` is a ring buffer, not a persistent file (`06-investigation-log.md:56-58`) |
 | coredumps | only if a capture was already running | they are deleted within seconds; a later directory walk sees stale dirents, not the files (`06-investigation-log.md:228-239`) |
-| the previous run's log | yes, unless something truncates it | `probe_open()` appends by default; the header records `log=append`. `tools/burn-in.sh` explicitly truncates over FTP before its run; a payload can instead ask for `PROBE_LOG_TRUNCATE`, which records `log=truncated` |
+| the previous run's log | yes, unless something truncates it | `probe_open()` appends by default; the header records `log=append`. A payload or a profile can ask for `log_mode=truncate`, which truncates once at open and records `log=truncated`; the burn-in profiles do, and keep only the current run plus the runner's trailing `run=` marker |
 
 The "previous log survives" rule is now the default. Still copy a log out when
 it is evidence you care about: an operator or a runner that explicitly truncates
@@ -932,8 +994,9 @@ the target will replace it.
   and you are certain the stack is fresh, emptying it is safe, but do that only
   after the reboot: deleting it while the stack is wedged defeats the guard.
 - **The old log.** It is appended to by default, so save or move it first if you
-  want a one-run file. `tools/burn-in.sh` truncates the target explicitly before
-  it starts; `hello-log` and the other payloads do not.
+  want a one-run file. The burn-in profiles set `log_mode=truncate`, which
+  discards earlier runs at payload open; `hello-log` and the other payloads
+  append. Copy out anything you need before starting a truncating run.
 - **One variable at a time.** Keep the config that hung and change one key per
   attempt. If you change size, seed and timeout together, you cannot tell which
   one mattered.

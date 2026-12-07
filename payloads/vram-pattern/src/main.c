@@ -290,24 +290,29 @@ int main(void)
     uint64_t run_start_us = 0;
     struct timespec start_ts;
 
-    if (probe_open("vram-pattern", VERSION) != 0) {
-        return 1;
-    }
-
+    /* The log mode comes from the config, so the config is read first. A
+     * config we cannot read is reported in a normal append-mode log. */
     vram_config_init(&cfg);
     if (vram_config_load(&cfg, CONFIG_PATH, &rejected) != 0) {
+        if (probe_open("vram-pattern", VERSION) != 0) {
+            return 1;
+        }
         probe_record("config=error path=%s", CONFIG_PATH);
         return probe_result(-1, "cannot read %s", CONFIG_PATH);
+    }
+    if (probe_open_mode("vram-pattern", VERSION, cfg.log_mode) != 0) {
+        return 1;
     }
     probe_record("config=size_mib=%lu requested_size_mib=%llu dispatches=%u "
                  "seconds=%u tick_s=%u verify_every=%u seed=%lu "
                  "fence_timeout_ms=%u init_timeout_ms=%u teardown_call=%u "
-                 "rejected=%lu",
+                 "log_mode=%s rejected=%lu",
                  (unsigned long)cfg.size_mib,
                  (unsigned long long)cfg.requested_size_mib, cfg.dispatches,
                  cfg.seconds, cfg.tick_s, cfg.verify_every,
                  (unsigned long)cfg.seed, cfg.fence_timeout_ms,
                  cfg.init_timeout_ms, cfg.teardown_call,
+                 probe_log_mode_name(cfg.log_mode),
                  (unsigned long)rejected);
     probe_record("requested=%llu effective_mib=%lu",
                  (unsigned long long)cfg.requested_size_mib,

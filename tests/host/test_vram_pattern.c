@@ -497,6 +497,8 @@ static void test_config_defaults(void)
           "default init_timeout_ms %u, want 5000", cfg.init_timeout_ms);
     CHECK(cfg.teardown_call == 0u, "default teardown_call %u, want 0",
           cfg.teardown_call);
+    CHECK(cfg.log_mode == PROBE_LOG_MODE_APPEND,
+          "default log_mode is not append (the #31 decision)");
 }
 
 static void test_config_parse(void)
@@ -530,6 +532,9 @@ static void test_config_parse(void)
     CHECK(vram_config_parse_line(&cfg, "teardown_call=1",
                                  strlen("teardown_call=1")) == 0,
           "teardown_call=1 rejected");
+    CHECK(vram_config_parse_line(&cfg, "log_mode=truncate",
+                                 strlen("log_mode=truncate")) == 0,
+          "log_mode=truncate rejected");
 
     CHECK(cfg.size_mib == 16u, "size_mib %zu, want 16", cfg.size_mib);
     CHECK(cfg.requested_size_mib == 16u,
@@ -548,6 +553,14 @@ static void test_config_parse(void)
           cfg.init_timeout_ms);
     CHECK(cfg.teardown_call == 1u, "teardown_call %u, want 1",
           cfg.teardown_call);
+    CHECK(cfg.log_mode == PROBE_LOG_MODE_TRUNCATE,
+          "log_mode=truncate did not put the parser in truncate mode");
+
+    CHECK(vram_config_parse_line(&cfg, "log_mode=append",
+                                 strlen("log_mode=append")) == 0,
+          "log_mode=append rejected");
+    CHECK(cfg.log_mode == PROBE_LOG_MODE_APPEND,
+          "log_mode=append did not put the parser in append mode");
 }
 
 static void test_config_clamp_and_reject(void)
@@ -708,6 +721,13 @@ static void test_config_clamp_and_reject(void)
     vram_config_init(&cfg);
     CHECK(vram_config_parse_line(&cfg, "seed=12x3", strlen("seed=12x3")) == -1,
           "garbage seed not rejected");
+
+    vram_config_init(&cfg);
+    CHECK(vram_config_parse_line(&cfg, "log_mode=truncated",
+                                 strlen("log_mode=truncated")) == -1,
+          "garbage log_mode not rejected");
+    CHECK(cfg.log_mode == PROBE_LOG_MODE_APPEND,
+          "garbage changed log_mode");
 }
 
 int main(void)
