@@ -60,6 +60,14 @@ int probe_open_mode(const char *name, const char *version, probe_log_mode mode);
 const char *probe_log_mode_name(probe_log_mode mode);
 
 /*
+ * The probe name and version passed to the last successful open, or "unknown"
+ * before one. The GPU busy marker records them so an operator reading the file
+ * over FTP can tell which payload left it behind.
+ */
+const char *probe_name(void);
+const char *probe_version(void);
+
+/*
  * The log path resolved by the last probe_open()/probe_open_flags() call, or
  * the override set by probe_set_path() when no open has happened yet. This is
  * the path a payload must print, rather than reconstructing the filename from

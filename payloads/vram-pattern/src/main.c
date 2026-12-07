@@ -331,11 +331,14 @@ int main(void)
     probe_record("pattern=seed=0x%08x formula=seed+index rotation=per-dispatch",
                  (unsigned)fill_seed);
 
-    /* Precondition: refuse if a previous run wedged and failed to clear the
-     * busy marker. Checked before any AGC module is loaded. */
-    if (gpu_marker_present()) {
-        return probe_result(-1,
-                            "graphics stack previously wedged; reboot the console");
+    /* Precondition: refuse if this boot already wedged and failed to clear the
+     * busy marker. A marker from an earlier boot is recorded, cleared and
+     * allowed through. Checked before any AGC module is loaded. */
+    if (gpu_marker_check() == GPU_MARKER_WEDGED) {
+        return probe_result(
+            -1,
+            "graphics stack previously wedged; reboot the console or delete "
+            "/data/ps5-hw-probe/gpu-busy");
     }
 
     /* 1. Load the AGC modules and resolve the AGC entry points. Load by

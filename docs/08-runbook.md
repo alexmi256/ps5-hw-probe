@@ -103,29 +103,34 @@ operational rule is therefore:
 > payload that hangs has left it, and the console needs a power cycle before the
 > next attempt (`02-architecture.md:173-176`).
 
-`gpu-soak` and `vram-pattern` implement this rule. Before their first AGC call
-they write `/data/ps5-hw-probe/gpu-busy`, and they remove it after a clean
-teardown (or when init was refused before anything was initialised)
-(`02-architecture.md:127-133`; `common/gpu.c:16`, `63-85`;
-`payloads/gpu-soak/src/main.c:351-359`;
-`payloads/vram-pattern/src/main.c`). If a
-previous run left the marker, they refuse with
-`RESULT: SKIP graphics stack previously wedged; reboot the console` before
-touching AGC (`payloads/gpu-soak/src/main.c:292-297`;
-`payloads/vram-pattern/src/main.c`). Presence is tested as "exists and
-is non-empty"; an empty file counts as absent (`common/gpu.c:49-61`).
+`gpu-smoke`, `gpu-soak` and `vram-pattern` implement this rule. Before their
+first AGC call they write `/data/ps5-hw-probe/gpu-busy`, and they remove it
+after a clean teardown (or when init was refused before anything was
+initialised) (`02-architecture.md`, "GPU path"; `common/gpu.c`). All three also
+check it before touching AGC.
 
-**`gpu-smoke` predates that machinery and does not participate in it.** Its
-`main.c` has no `gpu_marker_*` call and its Makefile does not link
-`common/gpu.c` or `common/gpu-lifecycle.c` (`payloads/gpu-smoke/Makefile:21-23`;
-`payloads/gpu-smoke/src/main.c:153-227`). It neither sets nor checks the marker,
-and it has no driver-call watchdog. For `gpu-smoke` the one-payload-per-boot
-rule is manual: check the marker before it, treat it as the first GPU payload
-after a boot, and reboot after it.
+The marker carries a boot identity as well as the payload that wrote it:
+
+```
+probe=<payload name> version=<payload version>
+written=<UTC timestamp, YYYY-MM-DDTHH:MM:SSZ>
+boot_mono=<CLOCK_MONOTONIC seconds when written>
+state=wedged
+```
+
+`CLOCK_MONOTONIC` resets at boot, so if the stored `boot_mono` is more than the
+5 s tolerance ahead of the current monotonic clock, the marker is from an
+earlier boot. A run that finds one records
+`gpu-busy=stale stored_mono=<n> current_mono=<n> action=cleared`, deletes the
+file and continues. A marker from **this** boot still refuses with
+`RESULT: SKIP graphics stack previously wedged; reboot the console or delete /data/ps5-hw-probe/gpu-busy`
+before touching AGC. A marker with no parseable `boot_mono` is treated as this
+boot's (fail closed), because it cannot prove a reboot. Presence is tested as
+"exists and is non-empty"; an empty file counts as absent (`common/gpu.c`).
 
 The marker is a **lifecycle flag, not a hardware verdict**. It means "a GPU
 payload started, and did not complete a clean teardown"; it does not say why,
-and it does not prove the GPU is damaged (`02-architecture.md:127-133`). A
+and it does not prove the GPU is damaged (`02-architecture.md`, "GPU path"). A
 stalled driver call or a hard freeze also leaves it set.
 
 ### 1.4 Before every run
@@ -949,7 +954,9 @@ convert one hang into several by retrying (`02-architecture.md:219-224`).
    (`tools/ps5-status.sh:52-95`). Fetch the exact path from the test section.
 3. **Check the GPU marker.** `get /data/ps5-hw-probe/gpu-busy /tmp/gpu-busy`
    and test `-s /tmp/gpu-busy`. Presence means a GPU payload did not complete a
-   clean teardown (`common/gpu.c:63-76`).
+   clean teardown (`common/gpu.c`). Read `boot_mono` too: a value ahead of this
+   boot's uptime is from an earlier boot, and the next GPU payload clears it
+   automatically.
 4. **Save any live kernel log.** If `klogsrv` was already streaming on 3232,
    keep the tail. The useful lines name the exception, for example
    `0xa0d0c00c` (`GPU_FAULT_SUSPENDPOINT_TIMEOUT_IN_RUN_ASYNC`), `0xa0d0c00d`,
@@ -988,11 +995,13 @@ the target will replace it.
 - **The wedged graphics stack: a power cycle.** There is no in-payload reset
   that the project trusts, which is why the rule is one GPU payload per boot
   (`02-architecture.md:173-176`).
-- **The `gpu-busy` marker.** After the reboot, check it again. A clean run
-  clears it (`common/gpu.c:78-85`); an empty file counts as absent
-  (`common/gpu.c:49-61`). If it is still present on a freshly rebooted console
-  and you are certain the stack is fresh, emptying it is safe, but do that only
-  after the reboot: deleting it while the stack is wedged defeats the guard.
+- **The `gpu-busy` marker.** A clean run clears it (`common/gpu.c`). After a
+  reboot, the next GPU payload detects the old `boot_mono` as stale, records
+  `gpu-busy=stale ... action=cleared` and removes it; an empty file counts as
+  absent. A marker without `boot_mono` (an older format or a damaged file) is
+  treated as this boot's and still refuses, so delete it over FTP after the
+  reboot. Deleting a marker while the stack is actually wedged defeats the
+  guard, so do that only when you are certain the stack is fresh.
 - **The old log.** It is appended to by default, so save or move it first if you
   want a one-run file. The burn-in profiles set `log_mode=truncate`, which
   discards earlier runs at payload open; `hello-log` and the other payloads
@@ -1009,7 +1018,8 @@ the target will replace it.
 
 | what you see | what it means | what to do |
 |---|---|---|
-| `RESULT: SKIP graphics stack previously wedged; reboot the console` | the previous GPU run left the marker; this run refused before touching AGC (`payloads/gpu-soak/src/main.c:292-297`; `payloads/vram-pattern/src/main.c:224-229`) | Reboot, check the marker, rerun. Nothing was measured. |
+| `RESULT: SKIP graphics stack previously wedged; reboot the console or delete /data/ps5-hw-probe/gpu-busy` | a GPU run in **this** boot left the marker; this run refused before touching AGC (`payloads/gpu-smoke/src/main.c`; `payloads/gpu-soak/src/main.c`; `payloads/vram-pattern/src/main.c`) | Reboot or delete the marker, then rerun. A reboot is enough for a marker with `boot_mono`: the next run records `gpu-busy=stale` and clears it. Nothing was measured. |
+| `gpu-busy=stale stored_mono=... current_mono=... action=cleared` | the marker was from an earlier boot, so this run discarded it and continued (`common/gpu.c`) | No action needed; this is the automatic recovery. If `action=clear-failed`, delete `/data/ps5-hw-probe/gpu-busy` over FTP before the next run. |
 | `RESULT: SKIP AGC init stalled` | the watchdog fired because `sceAgcInit` did not return within `init_timeout_ms`; the process `_exit(3)`d (`02-architecture.md:136-149`; `common/gpu-lifecycle.c:51-67`) | The stack is wedged. Reboot. Do not treat it as a memory failure. |
 | `RESULT: SKIP submit stalled` | the watchdog fired inside `sceAgcDriverSubmitDcb`; the last `submit i=... rc=pending` names the call (`payloads/vram-pattern/src/main.c:437-460`) | The stack is wedged. Reboot. |
 | `RESULT: FAIL n errors` with a full set of records | the test ran and measured something: a mismatch, a submit error, a fence timeout, or a verify error | This is a test result. Preserve it and interpret it with section 4. Reboot only if the test says a submission may still be in flight (a fence timeout) or if a GPU payload was involved. |
