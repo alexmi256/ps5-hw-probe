@@ -165,11 +165,14 @@ on this console — castation's `gpu-triangle.elf` verified 65 536 pixels
   permutation. `groups` is `ceil(words / 64)` — 4096 groups for 1 MiB.
 - **Record shape.** Each dispatch writes
   `dispatch=<n> groups=<n> size_mib=<n> submit=<rc> suspend=<rc>
-  fence_us=<n> verified=<0|1> mismatches=<n>`. A verified dispatch is followed
-  by the first eight bad byte offsets with `expected=`/`got=` and a 16-bucket
-  mismatch histogram over the region. The CPU prefill is the complement of the
-  expected pattern, so every untouched word is a mismatch rather than a
-  coincidence.
+  fence_us=<n> verified=<0|1> mismatches=<n>`. A verified dispatch that found
+  mismatches is followed by the first eight bad byte offsets with
+  `expected=`/`got=` and a 16-bucket mismatch histogram over the region; the
+  final verify always writes one. `log_every=N` samples the per-dispatch
+  records and the summary records `sampled=1/N`; the last dispatch is always
+  written (`docs/03-conventions.md`, "Log budget"). The CPU prefill is the
+  complement of the expected pattern, so every untouched word is a mismatch
+  rather than a coincidence.
 - **Soak records.** A run writes `tick elapsed_s=<n> dispatches=<n> bytes=<n>
   mismatches=<n>` every `tick_s` (default 60), then a final
   `soak=size_mib=<n> dispatches=<n> bytes=<n> verified_bytes=<n> seconds=<n>
@@ -243,7 +246,11 @@ reproduce a game's allocations, but it separates "sustained compute" from
   `frame_soak=frames=<n> bytes=<n> verified_bytes=<n> seconds=<n> fps=<n>
   mismatches=<n>` before the verdict. A frame that did not flip because its
   submit or fence failed records a negative flip code; a non-zero flip return
-  is counted as an error. `present=0` records `flip=skipped`.
+  is counted as an error. `present=0` records `flip=skipped`. A histogram is
+  written only for a verify that found mismatches, plus one at the end of the
+  run; `log_every=N` samples the per-frame records and the summary records
+  `sampled=1/N`, with the final frame always written
+  (`docs/03-conventions.md`, "Log budget").
 - **Size.** `size_mib` defaults to 4 and is clamped to 1..32. That is the range
   the compute path has evidence for; a larger request is not promoted to a
   default. The frame buffers are separate allocations, so the run records both

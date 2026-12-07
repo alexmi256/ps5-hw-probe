@@ -20,6 +20,10 @@
  * clamp now reaches 64 MiB (issue #38) so the boundary can be measured; the
  * payload records the requested size separately and flags a request above the
  * 32 MiB castation saw fail, instead of silently treating it as safe.
+ *
+ * Issue #53 adds `log_every` (default 1): every Nth dispatch writes its
+ * per-iteration records, and the final dispatch always does, so a multi-hour
+ * soak can trade per-dispatch detail for a readable log without losing its tail.
  */
 
 #include <stddef.h>
@@ -44,6 +48,8 @@
 #define VRAM_CONFIG_INIT_TIMEOUT_MS_MAX 60000u
 #define VRAM_CONFIG_TEARDOWN_CALL_MIN 0u
 #define VRAM_CONFIG_TEARDOWN_CALL_MAX 1u
+#define VRAM_CONFIG_LOG_EVERY_MIN 1u
+#define VRAM_CONFIG_LOG_EVERY_MAX 1000000u
 
 /* castation's gpu_memory.cpp found 32 MiB time out on every submission with
  * the dispatch held identical to a working 1 MiB run. A larger request is
@@ -61,6 +67,7 @@
 #define VRAM_CONFIG_DEFAULT_FENCE_TIMEOUT_MS 5000u
 #define VRAM_CONFIG_DEFAULT_INIT_TIMEOUT_MS 5000u
 #define VRAM_CONFIG_DEFAULT_TEARDOWN_CALL 0u
+#define VRAM_CONFIG_DEFAULT_LOG_EVERY 1u
 
 /*
  * log_mode defaults to append, preserving the #31 decision; the vram-soak
@@ -81,6 +88,7 @@ typedef struct {
     unsigned fence_timeout_ms; /* completion-marker poll deadline, ms */
     unsigned init_timeout_ms;  /* AGC init watchdog deadline, ms */
     unsigned teardown_call;  /* 1 = actually call the AGC teardown symbols */
+    unsigned log_every;      /* write every Nth dispatch's per-iteration records */
     probe_log_mode log_mode; /* append (default) or truncate at open */
 } vram_config;
 
@@ -105,8 +113,9 @@ void vram_config_init(vram_config *cfg);
  * VRAM_CONFIG_FENCE_TIMEOUT_MS_MAX]; init_timeout_ms is clamped to
  * [VRAM_CONFIG_INIT_TIMEOUT_MS_MIN, VRAM_CONFIG_INIT_TIMEOUT_MS_MAX];
  * teardown_call is clamped to [VRAM_CONFIG_TEARDOWN_CALL_MIN,
- * VRAM_CONFIG_TEARDOWN_CALL_MAX]; log_mode accepts only append|truncate; the
- * seed accepts any uint64_t.
+ * VRAM_CONFIG_TEARDOWN_CALL_MAX]; log_every to
+ * [VRAM_CONFIG_LOG_EVERY_MIN, VRAM_CONFIG_LOG_EVERY_MAX]; log_mode accepts
+ * only append|truncate; the seed accepts any uint64_t.
  */
 int vram_config_parse_line(vram_config *cfg, const char *line, size_t len);
 

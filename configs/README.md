@@ -23,6 +23,11 @@ A `seconds=0` config is the single-pass mode: it runs `dispatches` submissions
 castation's `gpu_memory.cpp` found 32 MB timed out on every submission; a
 failure there is expected and is reported as such, not clamped away.
 
+The soak profiles set `log_every` so only every Nth dispatch writes its
+per-dispatch records; the final dispatch always does and the summary records
+`sampled=1/N`. A clean run writes one histogram at the end, not one per
+dispatch. See `docs/03-conventions.md`, "Log budget".
+
 ## vram-frame-soak profiles (VideoOut + GPU side)
 
 Uploaded as `/data/ps5-hw-probe/vram-frame-soak.conf` and run with
@@ -49,6 +54,12 @@ run lasts `seconds`; `seconds=0` means no time limit, so the run lasts `frames`
 frames; both zero is one frame. VideoOut is required: an open or registration
 failure is `RESULT: SKIP videout open=...` or `... register=...`, never a silent
 fall back to the compute-only path.
+
+The frame profiles also set `log_every`; the final frame always writes its
+records and the summary records `sampled=1/N`. Histograms appear only on a
+mismatch and once at the end, so a clean run is quiet. The 10-minute profile
+logs every tenth frame and stays under 1 MB; see `docs/03-conventions.md`,
+"Log budget".
 
 The GPU stack is one-shot per boot. Run one VRAM profile, read the verdict, then
 reboot before the next GPU payload. A fence timeout deliberately leaves the busy

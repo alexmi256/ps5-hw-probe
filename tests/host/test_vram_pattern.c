@@ -497,6 +497,7 @@ static void test_config_defaults(void)
           "default init_timeout_ms %u, want 5000", cfg.init_timeout_ms);
     CHECK(cfg.teardown_call == 0u, "default teardown_call %u, want 0",
           cfg.teardown_call);
+    CHECK(cfg.log_every == 1u, "default log_every %u, want 1", cfg.log_every);
     CHECK(cfg.log_mode == PROBE_LOG_MODE_APPEND,
           "default log_mode is not append (the #31 decision)");
 }
@@ -532,6 +533,9 @@ static void test_config_parse(void)
     CHECK(vram_config_parse_line(&cfg, "teardown_call=1",
                                  strlen("teardown_call=1")) == 0,
           "teardown_call=1 rejected");
+    CHECK(vram_config_parse_line(&cfg, "log_every=10",
+                                 strlen("log_every=10")) == 0,
+          "log_every=10 rejected");
     CHECK(vram_config_parse_line(&cfg, "log_mode=truncate",
                                  strlen("log_mode=truncate")) == 0,
           "log_mode=truncate rejected");
@@ -553,6 +557,7 @@ static void test_config_parse(void)
           cfg.init_timeout_ms);
     CHECK(cfg.teardown_call == 1u, "teardown_call %u, want 1",
           cfg.teardown_call);
+    CHECK(cfg.log_every == 10u, "log_every %u, want 10", cfg.log_every);
     CHECK(cfg.log_mode == PROBE_LOG_MODE_TRUNCATE,
           "log_mode=truncate did not put the parser in truncate mode");
 
@@ -684,6 +689,20 @@ static void test_config_clamp_and_reject(void)
           "teardown_call=2 not clamped to max");
 
     vram_config_init(&cfg);
+    CHECK(vram_config_parse_line(&cfg, "log_every=0",
+                                 strlen("log_every=0")) == 0,
+          "log_every=0 rejected");
+    CHECK(cfg.log_every == VRAM_CONFIG_LOG_EVERY_MIN,
+          "log_every=0 not clamped to min");
+
+    vram_config_init(&cfg);
+    CHECK(vram_config_parse_line(&cfg, "log_every=9999999",
+                                 strlen("log_every=9999999")) == 0,
+          "log_every huge rejected");
+    CHECK(cfg.log_every == VRAM_CONFIG_LOG_EVERY_MAX,
+          "log_every huge not clamped to max");
+
+    vram_config_init(&cfg);
     CHECK(vram_config_parse_line(&cfg, "size_mib=abc",
                                  strlen("size_mib=abc")) == -1,
           "garbage size_mib not rejected");
@@ -721,6 +740,13 @@ static void test_config_clamp_and_reject(void)
     vram_config_init(&cfg);
     CHECK(vram_config_parse_line(&cfg, "seed=12x3", strlen("seed=12x3")) == -1,
           "garbage seed not rejected");
+
+    vram_config_init(&cfg);
+    CHECK(vram_config_parse_line(&cfg, "log_every=often",
+                                 strlen("log_every=often")) == -1,
+          "garbage log_every not rejected");
+    CHECK(cfg.log_every == 1u, "garbage changed log_every to %u",
+          cfg.log_every);
 
     vram_config_init(&cfg);
     CHECK(vram_config_parse_line(&cfg, "log_mode=truncated",

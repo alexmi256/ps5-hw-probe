@@ -122,6 +122,24 @@ const char *probe_log_mode_name(probe_log_mode mode)
     return mode == PROBE_LOG_MODE_TRUNCATE ? "truncate" : "append";
 }
 
+int probe_log_iteration(uint64_t iteration, unsigned log_every, int last)
+{
+    const unsigned every = log_every != 0 ? log_every : 1u;
+
+    if (last) {
+        return 1;
+    }
+    return (iteration % every) == 0u;
+}
+
+int probe_log_histogram(int verified, size_t mismatches, int last)
+{
+    if (!verified) {
+        return 0;
+    }
+    return last || mismatches > 0u;
+}
+
 int probe_open_flags(const char *name, const char *version, unsigned flags)
 {
     const int truncate = (flags & PROBE_LOG_TRUNCATE) != 0u;
