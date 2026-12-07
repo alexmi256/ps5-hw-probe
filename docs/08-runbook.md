@@ -61,9 +61,9 @@ These exit codes are defined in `tools/ps5-status.sh:14-17` and produced by
 | port | service | required | why |
 |---|---|---|---|
 | `9021` | `elfldr` | yes | every payload is streamed here; `elfldr` on 9021 is the expected loader (`README.md:13`, `02-architecture.md:5-7`) |
-| `2121` | FTP, normally `ftpsrv` | yes | the verdict is a flat file on the console, fetched over FTP (`02-architecture.md:178-206`); `tools/burn-in.sh:30-31` uses 2121 |
-| `3232` | `klogsrv` | optional | live kernel log, useful when a test hangs (`01-evidence.md:20`; `06-investigation-log.md:56-58`) |
-| `9100` | `ps5-exporter` | optional | telemetry during a hang (`01-evidence.md:79-85`; `06-investigation-log.md:104-117`) |
+| `2121` | FTP, normally `ftpsrv` | yes | the verdict is a flat file on the console, fetched over FTP (`02-architecture.md:178-206`); `tools/burn-in.sh:30-31` uses 2121; also where the owner-maintained firmware file is read (section 6) |
+| `3232` | `klogsrv` | optional | live kernel log, useful when a test hangs (`01-evidence.md:20`; `06-investigation-log.md:56-58`); a best-effort firmware channel, but `klogsrv` sends no banner, so section 6 explains what it can and cannot supply |
+| `9100` | `ps5-exporter` | optional | telemetry during a hang (`01-evidence.md:79-85`; `06-investigation-log.md:104-117`); its `ps5_info` metric is the firmware channel `tools/run.sh` prefers |
 
 In payload terms, the console must have `elfldr` loaded and listening on 9021
 (`README.md:11-13`; `02-architecture.md:5-7`) and an FTP server such as `ftpsrv`
@@ -137,8 +137,9 @@ stalled driver call or a hard freeze also leaves it set.
 ### 1.4 Before every run
 
 1. **Probe.** `tools/ps5-status.sh` must exit 0 (`tools/ps5-status.sh:89-95`).
-2. **Record the three identifiers.** Builder, SDK release and firmware; see
-   section 6 (`03-conventions.md:99-107`).
+2. **Record the three identifiers.** Builder, SDK release and firmware; the
+   runner derives the last two where it can and records which channel won
+   (section 6; `03-conventions.md:99-107`).
 3. **Know the boot state.** No game and no other GPU payload in this boot. For
    any GPU payload, check the marker (section 1.5); for `gpu-smoke`, reboot
    first if you are unsure.
@@ -1168,8 +1169,61 @@ to replay the run.
 | thing | how to capture it | why it matters |
 |---|---|---|
 | builder | `tools/run.sh` fills `builder=` from `PS5_BUILDER`, the container build-environment file, the `ps5-hw-probe-build` image id, or `clang --version`. Override it when you know a build came from somewhere else. | a host clang 23 build is `UNIX - FreeBSD`, entry `0x0`; the container's clang 18 build is `UNIX - System V`, entry `0x64`, and only the latter resembles a published payload (`03-conventions.md:84-97`) |
-| SDK release | `tools/run.sh` fills `sdk=` from `PS5_PAYLOAD_SDK` (or the usual install locations) and `sdk_version=` from `PS5_SDK_VERSION`; a release that cannot be identified is written as `unknown`. | a verdict built against a different SDK is not the same run |
-| firmware | `tools/run.sh --firmware V` or `PS5_FIRMWARE=V`; without it the header says `firmware=unknown`. Every hardware result here is 13.60 (`01-evidence.md:112`). | a verdict compared across firmware without it is meaningless (`03-conventions.md:99-107`; `02-architecture.md:237`) |
+| SDK release | `sdk=` comes from `PS5_PAYLOAD_SDK` (or the usual install locations). `sdk_version=` is `--sdk-version` / `PS5_SDK_VERSION` first, then the SDK's `VERSION`/`version.txt`, then `git describe`, then the bundled clang. The header records the winner in `sdk_version_source=`. | a verdict built against a different SDK is not the same run |
+| firmware | `firmware=` is `--firmware` / `PS5_FIRMWARE` first, then `ps5_info` from `ps5-exporter` on 9100, then an explicit version line from `klogsrv` on 3232, then `/data/ps5-hw-probe/firmware[.txt]` over FTP. The header records the winner in `firmware_source=` and every channel tried in `firmware_probe=`. | a verdict compared across firmware without it is meaningless (`03-conventions.md:99-107`; `02-architecture.md:237`) |
+
+The order is a precedence: the first source that yields a value wins, and an
+explicit `--firmware` / `--sdk-version` (or the matching environment variable)
+always wins over derivation. Nothing is guessed:
+
+| field | precedence (first that yields a value) | header source |
+|---|---|---|
+| `sdk_version` | `--sdk-version V` / `PS5_SDK_VERSION=V` | `flag` |
+| | `VERSION`, `version.txt`, `version`, `.ps5-sdk-version` in the SDK | `file` |
+| | `git -C "$PS5_PAYLOAD_SDK" describe --always --dirty` | `git` |
+| | `$PS5_PAYLOAD_SDK/bin/clang --version` (then `host/bin`, `toolchain/bin`) | `toolchain` |
+| | nothing | `none` (`sdk_version=unknown`) |
+| `firmware` | `--firmware V` / `PS5_FIRMWARE=V` | `flag` |
+| | `ps5_info{firmware="..."}` from `ps5-exporter` on 9100 | `metrics` |
+| | an explicit firmware / system-software version line in `/dev/klog` on 3232 | `klog` |
+| | `/data/ps5-hw-probe/firmware` or `firmware.txt` over FTP 2121 | `file` |
+| | nothing | `none` (`firmware=unknown`) |
+
+No stock console file is documented to contain the firmware version verbatim,
+so the file channel is a one-line file the owner can create once over FTP:
+
+```bash
+printf '13.60\n' > /tmp/firmware
+$FTP -Q "*MKD /data/ps5-hw-probe" -T /tmp/firmware \
+    "ftp://$HOST:2121/data/ps5-hw-probe/firmware"
+```
+
+The metrics channel is the reliable one when `ps5-exporter` is running;
+`klogsrv` forwards new `/dev/klog` messages and sends no per-connection banner,
+so the klog scan can only report what the console happens to print while
+connected. When nothing answers, the header says `firmware=unknown` and
+`firmware_probe=metrics:no klog:no file:no`; supply the value by hand rather
+than guessing it.
+
+A burn-in whose hardware verdict is `RESULT: PASS` but whose provenance is
+incomplete still exits 3, and prints the verdict and the summary first:
+
+```text
+vram-burn-in.sh: RESULT: PASS
+summary verdict=PASS provenance=INCOMPLETE missing=sdk_version,firmware
+vram-burn-in.sh: transcript header sdk_version is missing or unknown
+...
+```
+
+Re-check a saved transcript without a console:
+
+```bash
+tools/burn-in.sh --check-evidence captures/<run>.transcript.log
+tools/vram-burn-in.sh --check-evidence captures/<run>.transcript.log
+tools/vram-frame-burn-in.sh --check-evidence captures/<run>.transcript.log
+```
+
+`--check-evidence` exits 0 for a complete header and 3 for an incomplete one.
 
 Also record:
 
@@ -1193,13 +1247,16 @@ sha256=...
 builder=image=ps5-hw-probe-build id=sha256:..., clang 18.1.8, lld 18.1.8
 sdk=/opt/ps5-payload-sdk
 sdk_version=<release tag, or unknown>
+sdk_version_source=file|git|toolchain|flag|none
 firmware=13.60
+firmware_source=metrics|klog|file|flag|none
+firmware_probe=metrics:yes
 status=ready
 timestamp=2026-12-06T...
 ```
 
 `tools/run.sh` writes all of it; `--header-only` writes the same header without
-contacting a console. The payload's own header is `probe=<name>
+contacting a console (add `--probe` to try the firmware channels anyway). The payload's own header is `probe=<name>
 version=<semver>` followed by `log=append|truncated path=<resolved path>`, so the
 payload says which file it wrote while the transcript says which builder and
 console produced it. If a value cannot be named, it is `unknown`; a transcript

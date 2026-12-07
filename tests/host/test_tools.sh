@@ -116,8 +116,12 @@ else
         || fail "transcript header missing SDK path"
     grep -qx 'sdk_version=sdk-1.2.3' "$hdr_log" \
         || fail "transcript header missing SDK version"
+    grep -qx 'sdk_version_source=flag' "$hdr_log" \
+        || fail "transcript header missing sdk_version_source=flag"
     grep -qx 'firmware=13.60' "$hdr_log" \
         || fail "transcript header missing firmware"
+    grep -qx 'firmware_source=flag' "$hdr_log" \
+        || fail "transcript header missing firmware_source=flag"
     grep -q '^host=' "$hdr_log" \
         || fail "transcript header lost host="
     grep -q '^sha256=' "$hdr_log" \
@@ -145,7 +149,256 @@ if [ -z "$hdr_log" ] || [ ! -f "$hdr_log" ]; then
 else
     grep -qx 'firmware=unknown' "$hdr_log" \
         || fail "undetermined firmware must be written as unknown"
+    grep -qx 'firmware_source=none' "$hdr_log" \
+        || fail "undetermined firmware must record firmware_source=none"
+    grep -qx 'firmware_probe=skipped' "$hdr_log" \
+        || fail "console-free header must record that the probe was skipped"
 fi
+
+# 2c. Provenance is derived, not remembered (#48). SDK version: each source is
+#     tried in order and recorded. The values are explicit so the test does not
+#     depend on whichever SDK is installed on the machine.
+
+# File: VERSION in the SDK directory.
+mkdir -p "$tmp/sdk-file"
+printf 'v9.9.9\n' > "$tmp/sdk-file/VERSION"
+set +e
+env -u PS5_SDK_VERSION PS5_PAYLOAD_SDK="$tmp/sdk-file" PS5_BUILDER=test \
+    timeout 20 bash "$RUN" "$tmp/fake.elf" --out "$tmp/prov-file" \
+    --header-only >/dev/null 2>&1
+rc=$?
+set -e
+[ "$rc" -eq 0 ] || fail "run.sh --header-only (VERSION file) exited $rc (want 0)"
+hdr_log="$(find "$tmp/prov-file" -type f -name '*.log' -print -quit 2>/dev/null)"
+[ -n "$hdr_log" ] && [ -f "$hdr_log" ] || fail "no header for the VERSION-file SDK"
+grep -qx 'sdk_version=v9.9.9' "$hdr_log" \
+    || fail "sdk_version did not come from the SDK VERSION file"
+grep -qx 'sdk_version_source=file' "$hdr_log" \
+    || fail "sdk_version_source did not record the file method"
+
+# Git: describe the SDK checkout.
+if command -v git >/dev/null 2>&1; then
+    mkdir -p "$tmp/sdk-git"
+    git -C "$tmp/sdk-git" init -q
+    git -C "$tmp/sdk-git" config user.email test@example.invalid
+    git -C "$tmp/sdk-git" config user.name 'test'
+    : > "$tmp/sdk-git/marker"
+    git -C "$tmp/sdk-git" add marker
+    git -C "$tmp/sdk-git" commit -qm 'sdk snapshot'
+    git -C "$tmp/sdk-git" tag -a v0.4.0 -m 'sdk release'
+    set +e
+    env -u PS5_SDK_VERSION PS5_PAYLOAD_SDK="$tmp/sdk-git" PS5_BUILDER=test \
+        timeout 20 bash "$RUN" "$tmp/fake.elf" --out "$tmp/prov-git" \
+        --header-only >/dev/null 2>&1
+    rc=$?
+    set -e
+    [ "$rc" -eq 0 ] || fail "run.sh --header-only (git SDK) exited $rc (want 0)"
+    hdr_log="$(find "$tmp/prov-git" -type f -name '*.log' -print -quit 2>/dev/null)"
+    [ -n "$hdr_log" ] && [ -f "$hdr_log" ] || fail "no header for the git SDK"
+    grep -qx 'sdk_version=v0.4.0' "$hdr_log" \
+        || fail "sdk_version did not come from git describe"
+    grep -qx 'sdk_version_source=git' "$hdr_log" \
+        || fail "sdk_version_source did not record the git method"
+fi
+
+# Toolchain: no version file and no git tree, so the bundled clang is asked.
+mkdir -p "$tmp/sdk-tool/bin"
+printf '#!/bin/sh\necho "clang version 18.1.8 (test build)"\n' > "$tmp/sdk-tool/bin/clang"
+chmod +x "$tmp/sdk-tool/bin/clang"
+set +e
+env -u PS5_SDK_VERSION PS5_PAYLOAD_SDK="$tmp/sdk-tool" PS5_BUILDER=test \
+    timeout 20 bash "$RUN" "$tmp/fake.elf" --out "$tmp/prov-tool" \
+    --header-only >/dev/null 2>&1
+rc=$?
+set -e
+[ "$rc" -eq 0 ] || fail "run.sh --header-only (toolchain SDK) exited $rc (want 0)"
+hdr_log="$(find "$tmp/prov-tool" -type f -name '*.log' -print -quit 2>/dev/null)"
+[ -n "$hdr_log" ] && [ -f "$hdr_log" ] || fail "no header for the toolchain SDK"
+grep -qx 'sdk_version=clang 18.1.8' "$hdr_log" \
+    || fail "sdk_version did not come from the bundled compiler"
+grep -qx 'sdk_version_source=toolchain' "$hdr_log" \
+    || fail "sdk_version_source did not record the toolchain method"
+
+# Flag: an explicit PS5_SDK_VERSION wins over every derivable value.
+set +e
+env PS5_SDK_VERSION='sdk-from-flag' PS5_PAYLOAD_SDK="$tmp/sdk-file" \
+    PS5_BUILDER=test timeout 20 bash "$RUN" "$tmp/fake.elf" \
+    --out "$tmp/prov-flag" --header-only >/dev/null 2>&1
+rc=$?
+set -e
+[ "$rc" -eq 0 ] || fail "run.sh --header-only (SDK flag) exited $rc (want 0)"
+hdr_log="$(find "$tmp/prov-flag" -type f -name '*.log' -print -quit 2>/dev/null)"
+[ -n "$hdr_log" ] && [ -f "$hdr_log" ] || fail "no header for the SDK flag"
+grep -qx 'sdk_version=sdk-from-flag' "$hdr_log" \
+    || fail "PS5_SDK_VERSION did not override the SDK file"
+grep -qx 'sdk_version_source=flag' "$hdr_log" \
+    || fail "sdk_version_source did not record the flag method"
+
+# 2d. The firmware probe against a host with every channel closed must finish
+#     and record the attempt list, not hang or invent a version.
+set +e
+env -u PS5_FIRMWARE PS5_BUILDER=test PS5_SDK_VERSION='sdk-test' \
+    timeout 20 bash "$RUN" "$tmp/fake.elf" --host 127.0.0.1 \
+    --out "$tmp/prov-probe" --header-only --probe >/dev/null 2>&1
+rc=$?
+set -e
+case "$rc" in
+    0) : ;;
+    124) fail "run.sh --probe hung past 20s against 127.0.0.1" ;;
+    *) fail "run.sh --probe against 127.0.0.1 exited $rc (want 0)" ;;
+esac
+hdr_log="$(find "$tmp/prov-probe" -type f -name '*.log' -print -quit 2>/dev/null)"
+if [ -z "$hdr_log" ] || [ ! -f "$hdr_log" ]; then
+    fail "run.sh --probe wrote no header"
+else
+    grep -qx 'firmware=unknown' "$hdr_log" \
+        || fail "a closed console must leave firmware=unknown"
+    grep -qx 'firmware_source=none' "$hdr_log" \
+        || fail "a closed console must record firmware_source=none"
+    grep -qx 'firmware_probe=metrics:no klog:no file:no' "$hdr_log" \
+        || fail "the probe attempt list is not visible in the header"
+fi
+
+# 2e. The gate. A transcript with every field present passes; each missing
+#     field fails with its own message; a PASS with incomplete provenance still
+#     prints the verdict and the summary first. --check-evidence is the
+#     console-free form of the same check the run performs (#48).
+make_complete_header() {
+    # make_complete_header OUTDIR [extra run.sh args...]
+    local out=$1
+    shift
+    set +e
+    env -u PS5_FIRMWARE PS5_BUILDER='host clang test-builder' \
+        PS5_PAYLOAD_SDK='/opt/test-sdk' PS5_SDK_VERSION='sdk-gate' \
+        timeout 20 bash "$RUN" "$tmp/fake.elf" --out "$out" --header-only \
+        "$@" >/dev/null 2>&1
+    local rc=$?
+    set -e
+    case "$rc" in
+        0) : ;;
+        *) fail "run.sh --header-only for the gate exited $rc (want 0)" ;;
+    esac
+    header_log="$(find "$out" -type f -name '*.log' -print -quit 2>/dev/null)"
+}
+
+make_complete_header "$tmp/gate-flag" --firmware 13.60
+gate_log=$header_log
+if [ -z "$gate_log" ] || [ ! -f "$gate_log" ]; then
+    fail "no transcript for the --firmware gate test"
+else
+    cp "$gate_log" "$tmp/gate-complete.log"
+    grep -qx 'firmware=13.60' "$gate_log" \
+        || fail "--firmware did not reach the header"
+    grep -qx 'firmware_source=flag' "$gate_log" \
+        || fail "--firmware did not record firmware_source=flag"
+fi
+
+# The environment form of the override: PS5_FIRMWARE is read before any probe.
+set +e
+env -u PS5_FIRMWARE PS5_BUILDER='host clang test-builder' \
+    PS5_PAYLOAD_SDK='/opt/test-sdk' PS5_SDK_VERSION='sdk-gate' \
+    PS5_FIRMWARE='13.60' timeout 20 bash "$RUN" "$tmp/fake.elf" \
+    --out "$tmp/gate-env2" --header-only >/dev/null 2>&1
+rc=$?
+set -e
+[ "$rc" -eq 0 ] || fail "run.sh --header-only with PS5_FIRMWARE exited $rc (want 0)"
+env_log="$(find "$tmp/gate-env2" -type f -name '*.log' -print -quit 2>/dev/null)"
+if [ -z "$env_log" ] || [ ! -f "$env_log" ]; then
+    fail "no transcript for the PS5_FIRMWARE gate test"
+else
+    grep -qx 'firmware=13.60' "$env_log" \
+        || fail "PS5_FIRMWARE did not reach the header"
+fi
+
+if [ -f "$tmp/gate-complete.log" ]; then
+    for script in "$BURN_IN" "$VRAM_BURN_IN" "$FRAME_BURN_IN"; do
+        prog="$(basename "$script")"
+
+        set +e
+        gate_out="$(bash "$script" --check-evidence "$tmp/gate-complete.log" \
+            --verdict 'RESULT: PASS' 2>&1)"
+        rc=$?
+        set -e
+        case "$rc" in
+            0) : ;;
+            *) fail "$prog: a complete transcript exited $rc (want 0)" ;;
+        esac
+        case "$gate_out" in
+            *'summary verdict=PASS provenance=OK'*) : ;;
+            *) fail "$prog: a complete transcript did not report provenance=OK" ;;
+        esac
+
+        # Each field fails on its own, with a message naming it and a summary
+        # that lists exactly that field.
+        for key in builder sdk sdk_version firmware; do
+            grep -v "^${key}=" "$tmp/gate-complete.log" > "$tmp/gate-$key.log"
+            set +e
+            gate_out="$(bash "$script" --check-evidence "$tmp/gate-$key.log" \
+                --verdict 'RESULT: PASS' 2>&1)"
+            rc=$?
+            set -e
+            case "$rc" in
+                3) : ;;
+                *) fail "$prog: missing $key exited $rc (want 3)" ;;
+            esac
+            case "$gate_out" in
+                *"transcript header $key is missing or unknown"*) : ;;
+                *) fail "$prog: missing $key has no message naming it" ;;
+            esac
+            case "$gate_out" in
+                *"summary verdict=PASS provenance=INCOMPLETE missing=$key"*) : ;;
+                *) fail "$prog: missing $key is not in the summary line" ;;
+            esac
+        done
+
+        # Two missing fields: the exact summary the issue asks for, printed
+        # before any header complaint.
+        grep -v -e '^sdk_version=' -e '^firmware=' "$tmp/gate-complete.log" \
+            > "$tmp/gate-two.log"
+        set +e
+        gate_out="$(bash "$script" --check-evidence "$tmp/gate-two.log" \
+            --verdict 'RESULT: PASS' 2>&1)"
+        rc=$?
+        set -e
+        case "$rc" in
+            3) : ;;
+            *) fail "$prog: PASS with two missing fields exited $rc (want 3)" ;;
+        esac
+        first_line="$(printf '%s\n' "$gate_out" | sed -n '1p')"
+        [ "$first_line" = "$prog: RESULT: PASS" ] \
+            || fail "$prog: the verdict is not the first summary line"
+        second_line="$(printf '%s\n' "$gate_out" | sed -n '2p')"
+        [ "$second_line" = 'summary verdict=PASS provenance=INCOMPLETE missing=sdk_version,firmware' ] \
+            || fail "$prog: the summary line is '$second_line'"
+        summary_no="$(printf '%s\n' "$gate_out" \
+            | grep -n '^summary ' | cut -d: -f1 | head -n1)"
+        header_no="$(printf '%s\n' "$gate_out" \
+            | grep -n 'transcript header ' | cut -d: -f1 | head -n1)"
+        if [ -n "$summary_no" ] && [ -n "$header_no" ] \
+            && [ "$summary_no" -gt "$header_no" ]; then
+            fail "$prog: header complaints are printed before the summary"
+        fi
+    done
+fi
+
+# --firmware and PS5_FIRMWARE satisfy the gate.
+for source in "$gate_log" "$env_log"; do
+    if [ -z "$source" ] || [ ! -f "$source" ]; then
+        fail "a firmware override produced no transcript to check"
+        continue
+    fi
+    for script in "$BURN_IN" "$VRAM_BURN_IN" "$FRAME_BURN_IN"; do
+        set +e
+        bash "$script" --check-evidence "$source" --verdict 'RESULT: PASS' \
+            >/dev/null 2>&1
+        rc=$?
+        set -e
+        case "$rc" in
+            0) : ;;
+            *) fail "$(basename "$script"): a firmware override did not satisfy the gate (exit $rc)" ;;
+        esac
+    done
+done
 
 # 3. burn-in.sh against a bogus host must exit promptly without hanging. Its
 #    first action is the ps5-status probe, which against 127.0.0.1 reports the

@@ -25,14 +25,22 @@
 # under test freezes hard, and a harness that assumes otherwise hangs the
 # operator's terminal at the worst moment.
 #
+# When a run completes, this script also checks the evidence: the block must end
+# in exactly one valid RESULT line, and the tools/run.sh transcript must name its
+# builder, SDK, SDK version and firmware. The verdict and provenance summary
+# print first, so a PASS is never buried under header complaints (#48).
+#
 # Usage: burn-in.sh <profile.conf> [--host H] [--size-mib N] [--seconds N]
-#                                    [--poll S] [--force] [--dry-run]
+#                                    [--poll S] [--firmware V] [--force]
+#                                    [--dry-run]
 #       burn-in.sh --check-log FILE [--now EPOCH] [--force]
+#       burn-in.sh --check-evidence FILE [--verdict V]
 #
 # Exit codes:
-#   0  a RESULT line was captured (PASS, FAIL or SKIP), or --dry-run printed
+#   0  a RESULT line and a named transcript were captured, or --dry-run printed
 #      the effective config, or --check-log found no run in flight
-#   3  no RESULT (console stopped answering, or the run outlasted its deadline)
+#   3  no valid RESULT/evidence (console stopped answering, the run outlasted
+#      its deadline, or the transcript/header was incomplete)
 #   64 usage error, 66 a required file is missing
 #   75 refused: another run is still in flight (override with --force)
 
@@ -44,15 +52,21 @@ PROG="$(basename "$0")"
 
 # shellcheck source=log-guard.sh
 . "$HERE/log-guard.sh"
+# shellcheck source=provenance.sh
+. "$HERE/provenance.sh"
 
 HOST=192.168.8.170
 FTP_PORT=2121
 POLL=60
 SIZE_OVERRIDE=
 SECONDS_OVERRIDE=
+FIRMWARE=${PS5_FIRMWARE:-}
 FORCE=0
 DRY_RUN=0
 CHECK_LOG=
+CHECK_EVIDENCE=
+EVIDENCE_VERDICT='RESULT: PASS'
+EVIDENCE_VERDICT_SET=0
 NOW_OVERRIDE=
 MARGIN_S=120
 DEFAULT_EXPECTED_S=300
@@ -82,14 +96,18 @@ usage() {
     printf '  --size-mib N   override the profile size_mib for this run\n'
     printf '  --seconds N    override the profile seconds for this run\n'
     printf '  --poll S       poll the remote log every S seconds (default %s)\n' "$POLL"
+    printf '  --firmware V   console firmware for the transcript header\n'
     printf '  --force        start even if a run marker has no RESULT yet; the two\n'
     printf '                 runs share one console and one log, so the in-flight\n'
     printf '                 verdict may be overwritten or lost\n'
     printf '  --dry-run      print the effective config and exit (no console)\n'
     printf '  --check-log F  apply the overlap check to a saved log and exit (no console)\n'
+    printf '  --check-evidence F  check a saved run.sh transcript and print the\n'
+    printf '                 provenance summary (no console)\n'
+    printf '  --verdict V    verdict for --check-evidence (default "RESULT: PASS")\n'
     printf '  --now EPOCH    clock for --check-log (default: now)\n'
-    printf '\nExit: 0 = RESULT captured / check passed, 3 = no RESULT, 75 = another\n'
-    printf 'run is still in flight (use --force to override).\n'
+    printf '\nExit: 0 = RESULT + named transcript / check passed, 3 = no valid\n'
+    printf 'evidence, 75 = another run is still in flight (use --force).\n'
 }
 
 is_uint() {
@@ -105,9 +123,12 @@ while [ $# -gt 0 ]; do
         --size-mib) SIZE_OVERRIDE=${2:?$PROG: --size-mib needs a value}; shift 2 ;;
         --seconds) SECONDS_OVERRIDE=${2:?$PROG: --seconds needs a value}; shift 2 ;;
         --poll) POLL=${2:?$PROG: --poll needs a value}; shift 2 ;;
+        --firmware) FIRMWARE=${2:?$PROG: --firmware needs a value}; shift 2 ;;
         --force) FORCE=1; shift ;;
         --dry-run) DRY_RUN=1; shift ;;
         --check-log) CHECK_LOG=${2:?$PROG: --check-log needs a value}; shift 2 ;;
+        --check-evidence) CHECK_EVIDENCE=${2:?$PROG: --check-evidence needs a value}; shift 2 ;;
+        --verdict) EVIDENCE_VERDICT=${2:?$PROG: --verdict needs a value}; EVIDENCE_VERDICT_SET=1; shift 2 ;;
         --now) NOW_OVERRIDE=${2:?$PROG: --now needs a value}; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         -*) usage >&2; exit 64 ;;
@@ -126,9 +147,23 @@ if [ -n "$NOW_OVERRIDE" ] && [ -z "$CHECK_LOG" ]; then
     printf '%s: --now is only valid with --check-log\n' "$PROG" >&2
     exit 64
 fi
+if [ "$EVIDENCE_VERDICT_SET" -eq 1 ] && [ -z "$CHECK_EVIDENCE" ]; then
+    printf '%s: --verdict is only valid with --check-evidence\n' "$PROG" >&2
+    exit 64
+fi
 if [ -n "$NOW_OVERRIDE" ] && ! is_uint "$NOW_OVERRIDE"; then
     printf '%s: --now expects a non-negative integer\n' "$PROG" >&2
     exit 64
+fi
+
+# --check-evidence is the console-free form of the header gate. It is what the
+# host test uses to pin the summary order and the per-field messages.
+if [ -n "$CHECK_EVIDENCE" ]; then
+    [ -f "$CHECK_EVIDENCE" ] || { printf '%s: no such transcript: %s\n' "$PROG" "$CHECK_EVIDENCE" >&2; exit 66; }
+    [ -r "$CHECK_EVIDENCE" ] || { printf '%s: not readable: %s\n' "$PROG" "$CHECK_EVIDENCE" >&2; exit 66; }
+    rc=0
+    provenance_report "$PROG" "$CHECK_EVIDENCE" "$EVIDENCE_VERDICT" || rc=$?
+    exit "$rc"
 fi
 
 # --check-log is the console-free form of the pre-flight check. It is what the
@@ -212,7 +247,8 @@ fi
 tmp_conf="$(mktemp)"
 tmp_log="$(mktemp)"
 tmp_block="$(mktemp)"
-trap 'rm -f "$tmp_conf" "$tmp_log" "$tmp_block"' EXIT
+run_transcripts="$(mktemp -d)"
+trap 'rm -f "$tmp_conf" "$tmp_log" "$tmp_block"; rm -rf "$run_transcripts"' EXIT
 
 # Probe before use. A refused loader port is a normal state, not an exception:
 # refuse to start rather than half-configure a console we cannot reach.
@@ -333,12 +369,16 @@ fi
 
 # 4. Launch the payload. The verdict reaches us via the log file, not the
 #    loader socket, so run.sh's exit code is not the verdict; it is bounded by
-#    run.sh's own --timeout and can never hang us here.
+#    run.sh's own --timeout and can never hang us here. Keep the transcript in
+#    a private directory until its header has been checked.
 [ -f "$ELF" ] || { printf '%s: no such payload: %s (build it first)\n' "$PROG" "$ELF" >&2; exit 66; }
 printf '%s: launching %s on %s (run=%s)\n' "$PROG" "$ELF" "$HOST" "$RUN_ID"
+run_args=(--host "$HOST" --timeout 30 --out "$run_transcripts")
+if [ -n "$FIRMWARE" ]; then
+    run_args+=(--firmware "$FIRMWARE")
+fi
 set +e
-bash "$HERE/run.sh" "$ELF" --host "$HOST" --timeout 30 --out "$ROOT/transcripts" \
-    >/dev/null 2>&1
+bash "$HERE/run.sh" "$ELF" "${run_args[@]}" >/dev/null 2>&1
 set -e
 
 # 5. Poll the log. The overall deadline is the payload's own duration plus a
@@ -391,13 +431,56 @@ if [ "$result_rc" -eq 0 ]; then
     dest="$CAPTURES/${ts}-${base}.log"
     cp "$tmp_log" "$dest"
 
+    transcript="$(find "$run_transcripts" -type f -name '*-ram-soak.log' -print -quit 2>/dev/null || true)"
+    if [ -n "$transcript" ] && [ -f "$transcript" ]; then
+        dest_transcript="$CAPTURES/${ts}-${base}.transcript.log"
+        cp "$transcript" "$dest_transcript"
+    else
+        dest_transcript=
+    fi
+
+    # Check the evidence inside this run's block. It must end in one valid
+    # RESULT line, and the transcript must name builder, SDK, SDK version and
+    # firmware. The verdict and provenance summary print first so a PASS is not
+    # buried under header complaints (#48).
+    evidence_ok=1
+    result_count="$(grep -c '^RESULT:' "$tmp_block" || true)"
+    last_line="$(awk 'NF { last=$0 } END { print last }' "$tmp_block")"
+    block_bad=0
+    case "$last_line" in
+        "RESULT: PASS"|"RESULT: FAIL "*|"RESULT: SKIP "*) : ;;
+        *) block_bad=1; evidence_ok=0 ;;
+    esac
+    count_bad=0
+    if [ "$result_count" -ne 1 ]; then
+        count_bad=1
+        evidence_ok=0
+    fi
+
+    provenance_report "$PROG" "$dest_transcript" "$verdict" || evidence_ok=0
+
+    if [ "$block_bad" -eq 1 ]; then
+        printf '%s: last line of run %s is not a valid RESULT: %s\n' \
+            "$PROG" "$RUN_ID" "$last_line" >&2
+    fi
+    if [ "$count_bad" -eq 1 ]; then
+        printf '%s: run %s has %s RESULT lines, want exactly 1\n' \
+            "$PROG" "$RUN_ID" "$result_count" >&2
+    fi
+
     soak_line="$(awk '/^soak=/{ print; exit }' "$tmp_block")"
     verified="$(printf '%s\n' "$soak_line" \
         | sed -nE 's/.* verified=([0-9]+).*/\1/p')"
-    printf '%s: %s\n' "$PROG" "$verdict"
     printf '%s: bytes_verified=%s\n' "$PROG" "${verified:-0}"
     printf '%s: log -> %s\n' "$PROG" "$dest"
-    exit 0
+    if [ -n "$dest_transcript" ]; then
+        printf '%s: transcript -> %s\n' "$PROG" "$dest_transcript"
+    fi
+
+    if [ "$evidence_ok" -eq 1 ]; then
+        exit 0
+    fi
+    exit 3
 fi
 
 printf '%s: %s\n' "$PROG" "$verdict" >&2
