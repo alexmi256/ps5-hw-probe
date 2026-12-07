@@ -83,6 +83,64 @@ if [ -e "$tmp/transcripts" ]; then
     fail "run.sh created a transcript directory despite refusing to send"
 fi
 
+# 2b. The transcript header must name its builder, SDK and firmware. run.sh
+#     --header-only writes the header without contacting a console, so this
+#     runs anywhere. Explicit identities must be echoed verbatim.
+set +e
+hdr_out="$(PS5_BUILDER='host clang test-builder' \
+    PS5_PAYLOAD_SDK='/opt/test-sdk' \
+    PS5_SDK_VERSION='sdk-1.2.3' \
+    PS5_FIRMWARE='13.60' \
+    timeout 20 bash "$RUN" "$tmp/fake.elf" --out "$tmp/header" \
+    --header-only 2>&1)"
+rc=$?
+set -e
+case "$rc" in
+    0) : ;;
+    *) fail "run.sh --header-only exited $rc (want 0)" ;;
+esac
+
+hdr_log="$(find "$tmp/header" -type f -name '*.log' -print -quit 2>/dev/null)"
+if [ -z "$hdr_log" ] || [ ! -f "$hdr_log" ]; then
+    fail "run.sh --header-only did not write a transcript header"
+else
+    grep -qx 'builder=host clang test-builder' "$hdr_log" \
+        || fail "transcript header missing builder identity"
+    grep -qx 'sdk=/opt/test-sdk' "$hdr_log" \
+        || fail "transcript header missing SDK path"
+    grep -qx 'sdk_version=sdk-1.2.3' "$hdr_log" \
+        || fail "transcript header missing SDK version"
+    grep -qx 'firmware=13.60' "$hdr_log" \
+        || fail "transcript header missing firmware"
+    grep -q '^host=' "$hdr_log" \
+        || fail "transcript header lost host="
+    grep -q '^sha256=' "$hdr_log" \
+        || fail "transcript header lost sha256="
+    grep -q '^timestamp=' "$hdr_log" \
+        || fail "transcript header lost timestamp="
+fi
+
+# When the firmware cannot be determined, the header must say "unknown", not
+# invent a version.
+set +e
+env -u PS5_FIRMWARE PS5_BUILDER='host clang test-builder' \
+    timeout 20 bash "$RUN" "$tmp/fake.elf" --out "$tmp/header-unknown" \
+    --header-only >/dev/null 2>&1
+rc=$?
+set -e
+case "$rc" in
+    0) : ;;
+    *) fail "run.sh --header-only without firmware exited $rc (want 0)" ;;
+esac
+
+hdr_log="$(find "$tmp/header-unknown" -type f -name '*.log' -print -quit 2>/dev/null)"
+if [ -z "$hdr_log" ] || [ ! -f "$hdr_log" ]; then
+    fail "run.sh --header-only without firmware wrote no header"
+else
+    grep -qx 'firmware=unknown' "$hdr_log" \
+        || fail "undetermined firmware must be written as unknown"
+fi
+
 # 3. burn-in.sh against a bogus host must exit promptly without hanging. Its
 #    first action is the ps5-status probe, which against 127.0.0.1 reports the
 #    loader closed (exit 2), so burn-in.sh must refuse before touching FTP or

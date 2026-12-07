@@ -25,6 +25,10 @@
 #define GPU_CONFIG_FENCE_TIMEOUT_MS_MAX 60000u
 #define GPU_CONFIG_ITERATIONS_MIN 1u
 #define GPU_CONFIG_ITERATIONS_MAX 1000u
+#define GPU_CONFIG_INIT_TIMEOUT_MS_MIN 1u
+#define GPU_CONFIG_INIT_TIMEOUT_MS_MAX 60000u
+#define GPU_CONFIG_TEARDOWN_CALL_MIN 0u
+#define GPU_CONFIG_TEARDOWN_CALL_MAX 1u
 
 /*
  * submit_mode is passed to sceAgcSetSubmitMode as an int. The strategy call is
@@ -39,6 +43,8 @@
 #define GPU_CONFIG_DEFAULT_ITERATIONS 1u
 #define GPU_CONFIG_DEFAULT_VALUE_SEED 24242ull
 #define GPU_CONFIG_DEFAULT_SUBMIT_MODE 0
+#define GPU_CONFIG_DEFAULT_INIT_TIMEOUT_MS 5000u
+#define GPU_CONFIG_DEFAULT_TEARDOWN_CALL 0u
 
 typedef struct {
     unsigned fence_timeout_ms; /* fence/marker poll deadline, ms */
@@ -46,6 +52,8 @@ typedef struct {
     uint64_t value_seed;       /* seed for the marker value */
     gpu_strategy strategy;     /* inter-submission strategy, default plain */
     int submit_mode;           /* value for strategy=set_mode */
+    unsigned init_timeout_ms;  /* AGC init and driver-call watchdog, ms */
+    unsigned teardown_call;    /* 1 = actually call the AGC teardown symbols */
 } gpu_config;
 
 /* Reset `cfg` to the defaults. */
@@ -63,8 +71,11 @@ void gpu_config_init(gpu_config *cfg);
  * GPU_CONFIG_FENCE_TIMEOUT_MS_MAX]; iterations is clamped to
  * [GPU_CONFIG_ITERATIONS_MIN, GPU_CONFIG_ITERATIONS_MAX]; submit_mode is
  * clamped to [GPU_CONFIG_SUBMIT_MODE_MIN, GPU_CONFIG_SUBMIT_MODE_MAX];
- * value_seed accepts any uint64_t. strategy must be one of plain, wait_clear,
- * reset, set_mode or multi; an unknown name is rejected and leaves the field
+ * init_timeout_ms is clamped to [GPU_CONFIG_INIT_TIMEOUT_MS_MIN,
+ * GPU_CONFIG_INIT_TIMEOUT_MS_MAX]; teardown_call is clamped to
+ * [GPU_CONFIG_TEARDOWN_CALL_MIN, GPU_CONFIG_TEARDOWN_CALL_MAX]; value_seed
+ * accepts any uint64_t. strategy must be one of plain, wait_clear, reset,
+ * set_mode or multi; an unknown name is rejected and leaves the field
  * unchanged (the default is plain, and a strategy is never silently selected).
  */
 int gpu_config_parse_line(gpu_config *cfg, const char *line, size_t len);

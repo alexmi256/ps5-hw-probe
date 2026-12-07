@@ -17,7 +17,7 @@ int main(void)
     if (probe_open("hello-log", "0.1.0") != 0) {
         return 1;
     }
-    probe_record("channel=flat-file path=/data/probe-hello.log");
+    probe_record("channel=flat-file path=%s", probe_path());
     probe_record("note=written by the payload process, read back over FTP");
     return probe_result(0, NULL);
 }

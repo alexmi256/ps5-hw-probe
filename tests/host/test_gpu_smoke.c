@@ -43,6 +43,10 @@ static void test_defaults(void)
           (int)GPU_STRATEGY_PLAIN);
     CHECK(cfg.submit_mode == 0, "default submit_mode %d, want 0",
           cfg.submit_mode);
+    CHECK(cfg.init_timeout_ms == 5000u,
+          "default init_timeout_ms %u, want 5000", cfg.init_timeout_ms);
+    CHECK(cfg.teardown_call == 0u, "default teardown_call %u, want 0",
+          cfg.teardown_call);
 }
 
 static void test_strategy_selection(void)
@@ -149,6 +153,12 @@ static void test_full_file(void)
     CHECK(gpu_config_parse_line(&cfg, "submit_mode=3",
                                 strlen("submit_mode=3")) == 0,
           "submit_mode=3 rejected");
+    CHECK(gpu_config_parse_line(&cfg, "init_timeout_ms=7000",
+                                strlen("init_timeout_ms=7000")) == 0,
+          "init_timeout_ms=7000 rejected");
+    CHECK(gpu_config_parse_line(&cfg, "teardown_call=1",
+                                strlen("teardown_call=1")) == 0,
+          "teardown_call=1 rejected");
 
     CHECK(cfg.fence_timeout_ms == 5000u, "fence_timeout_ms %u, want 5000",
           cfg.fence_timeout_ms);
@@ -158,6 +168,10 @@ static void test_full_file(void)
     CHECK(cfg.strategy == GPU_STRATEGY_MULTI, "strategy %d, want multi",
           (int)cfg.strategy);
     CHECK(cfg.submit_mode == 3, "submit_mode %d, want 3", cfg.submit_mode);
+    CHECK(cfg.init_timeout_ms == 7000u, "init_timeout_ms %u, want 7000",
+          cfg.init_timeout_ms);
+    CHECK(cfg.teardown_call == 1u, "teardown_call %u, want 1",
+          cfg.teardown_call);
 }
 
 static void test_partial_file(void)
@@ -178,6 +192,11 @@ static void test_partial_file(void)
           "strategy changed to %d, want default plain", (int)cfg.strategy);
     CHECK(cfg.submit_mode == 0, "submit_mode changed to %d, want default 0",
           cfg.submit_mode);
+    CHECK(cfg.init_timeout_ms == 5000u,
+          "init_timeout_ms changed to %u, want default 5000",
+          cfg.init_timeout_ms);
+    CHECK(cfg.teardown_call == 0u,
+          "teardown_call changed to %u, want default 0", cfg.teardown_call);
 }
 
 static void test_comments_and_whitespace(void)
@@ -227,6 +246,11 @@ static void test_garbage_rejected(void)
         "submit_mode=abc",
         "submit_mode=",
         "submit_mode=-1",
+        "init_timeout_ms=abc",
+        "init_timeout_ms=",
+        "teardown_call=abc",
+        "teardown_call=",
+        "teardown_call=-1",
     };
     gpu_config cfg;
     size_t i;
@@ -248,6 +272,10 @@ static void test_garbage_rejected(void)
           "garbage changed strategy to %d", (int)cfg.strategy);
     CHECK(cfg.submit_mode == 0, "garbage changed submit_mode to %d",
           cfg.submit_mode);
+    CHECK(cfg.init_timeout_ms == 5000u,
+          "garbage changed init_timeout_ms to %u", cfg.init_timeout_ms);
+    CHECK(cfg.teardown_call == 0u, "garbage changed teardown_call to %u",
+          cfg.teardown_call);
 }
 
 static void test_out_of_range_clamped(void)
@@ -292,6 +320,30 @@ static void test_out_of_range_clamped(void)
                                 strlen("value_seed=18446744073709551615")) == 0,
           "value_seed max rejected");
     CHECK(cfg.value_seed == 18446744073709551615ull, "value_seed max not preserved");
+
+    gpu_config_init(&cfg);
+    CHECK(gpu_config_parse_line(&cfg, "init_timeout_ms=0",
+                                strlen("init_timeout_ms=0")) == 0,
+          "init_timeout_ms=0 rejected");
+    CHECK(cfg.init_timeout_ms == GPU_CONFIG_INIT_TIMEOUT_MS_MIN,
+          "init_timeout_ms=0 clamped to %u, got %u",
+          GPU_CONFIG_INIT_TIMEOUT_MS_MIN, cfg.init_timeout_ms);
+
+    gpu_config_init(&cfg);
+    CHECK(gpu_config_parse_line(&cfg, "init_timeout_ms=999999999",
+                                strlen("init_timeout_ms=999999999")) == 0,
+          "init_timeout_ms huge rejected");
+    CHECK(cfg.init_timeout_ms == GPU_CONFIG_INIT_TIMEOUT_MS_MAX,
+          "init_timeout_ms huge clamped to %u, got %u",
+          GPU_CONFIG_INIT_TIMEOUT_MS_MAX, cfg.init_timeout_ms);
+
+    gpu_config_init(&cfg);
+    CHECK(gpu_config_parse_line(&cfg, "teardown_call=9",
+                                strlen("teardown_call=9")) == 0,
+          "teardown_call=9 rejected");
+    CHECK(cfg.teardown_call == GPU_CONFIG_TEARDOWN_CALL_MAX,
+          "teardown_call=9 clamped to %u, got %u",
+          GPU_CONFIG_TEARDOWN_CALL_MAX, cfg.teardown_call);
 }
 
 static void test_load_missing_file(void)
@@ -305,7 +357,8 @@ static void test_load_missing_file(void)
     CHECK(rejected == 0u, "missing file reported %zu rejected lines", rejected);
     CHECK(cfg.fence_timeout_ms == 3000u && cfg.iterations == 1u &&
           cfg.value_seed == 24242ull &&
-          cfg.strategy == GPU_STRATEGY_PLAIN && cfg.submit_mode == 0,
+          cfg.strategy == GPU_STRATEGY_PLAIN && cfg.submit_mode == 0 &&
+          cfg.init_timeout_ms == 5000u && cfg.teardown_call == 0u,
           "missing file changed a default");
 }
 
@@ -320,6 +373,8 @@ static void test_load_file(void)
         "value_seed=4242\r\n"
         "strategy=reset\n"
         "submit_mode=9\n"
+        "init_timeout_ms=8000\n"
+        "teardown_call=1\n"
         "iterations=bogus\n";
     int fd = mkstemp(tmpl);
     FILE *f;
@@ -352,6 +407,10 @@ static void test_load_file(void)
     CHECK(cfg.strategy == GPU_STRATEGY_RESET, "strategy %d, want reset",
           (int)cfg.strategy);
     CHECK(cfg.submit_mode == 9, "submit_mode %d, want 9", cfg.submit_mode);
+    CHECK(cfg.init_timeout_ms == 8000u, "init_timeout_ms %u, want 8000",
+          cfg.init_timeout_ms);
+    CHECK(cfg.teardown_call == 1u, "teardown_call %u, want 1",
+          cfg.teardown_call);
 
     unlink(tmpl);
 }

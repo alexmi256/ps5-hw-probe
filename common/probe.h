@@ -15,12 +15,37 @@
  */
 
 /*
- * Open the probe's log file. The file is created (or truncated) at
- * "/data/probe-<name>.log" unless probe_set_path() overrode the path, and the
- * header line "probe=<name> version=<version>" is written and flushed.
- * Returns 0 on success, -1 if the file could not be opened or written.
+ * How probe_open_flags() treats an existing log. The default is append: a
+ * rerun keeps the previous records, so evidence from an earlier run is still
+ * reachable. A payload that wants a fresh file may ask for PROBE_LOG_TRUNCATE,
+ * which truncates once at the start of the run. Either decision is recorded in
+ * a "log=append path=..." or "log=truncated path=..." line.
+ */
+#define PROBE_LOG_APPEND 0u
+#define PROBE_LOG_TRUNCATE 1u
+
+/*
+ * Open the probe's log file and write the header records, flushed immediately:
+ *
+ *   probe=<name> version=<version>
+ *   log=append|truncated path=<resolved path>
+ *
+ * The path is "/data/probe-<name>.log" unless probe_set_path() overrode it.
+ * probe_open() is the same call with PROBE_LOG_APPEND, so an existing log is
+ * preserved by default. Returns 0 on success, -1 if the file could not be
+ * opened or written.
  */
 int probe_open(const char *name, const char *version);
+int probe_open_flags(const char *name, const char *version, unsigned flags);
+
+/*
+ * The log path resolved by the last probe_open()/probe_open_flags() call, or
+ * the override set by probe_set_path() when no open has happened yet. This is
+ * the path a payload must print, rather than reconstructing the filename from
+ * the probe name and letting the two drift apart. Returns NULL only when
+ * neither an override nor an open has supplied a path.
+ */
+const char *probe_path(void);
 
 /*
  * Write one "key=value" line (probe_record appends the newline) and flush it

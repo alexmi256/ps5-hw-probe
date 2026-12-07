@@ -139,13 +139,15 @@ stalled driver call or a hard freeze also leaves it set.
 4. **Build in the reference container.** A host build with clang 23 produces a
    different ELF (OS/ABI FreeBSD, entry `0x0`) and is for iteration only
    (`03-conventions.md:84-97`).
-5. **Truncate the target log before sending.** At this commit `probe_open()`
-   opens the log with `O_TRUNC` (`common/probe.c:41`), so a new run overwrites
-   the old one; truncating first also prevents a poll from reading a stale
-   `RESULT:` before the payload starts.
+5. **Decide append or truncate before sending.** `probe_open()` now appends, so
+   a rerun keeps the previous records and the log is not the first casualty of a
+   mistake. `tools/burn-in.sh` deliberately truncates the target log before it
+   starts so its poll cannot read a stale `RESULT:`; do the same by hand only
+   when you want a single-run file. A payload can also request a fresh file with
+   `probe_open_flags(..., PROBE_LOG_TRUNCATE)`.
 6. **Send, wait for `RESULT:`, fetch the log.** Do not rely on the loader socket.
-7. **Save the transcript.** The payload log has no timestamp (`common/probe.c:54`);
-   `tools/run.sh` writes one into its own header (`tools/run.sh:99-108`).
+7. **Save the transcript.** The payload log has no timestamp; `tools/run.sh`
+   writes one into its own header along with the builder, SDK and firmware.
 8. **Reboot after any GPU payload** before the next one (`02-architecture.md:173-176`).
 
 Payload ELFs are gitignored (`*.elf` in `.gitignore`), so a fresh checkout has no
@@ -268,13 +270,12 @@ wait_log /data/probe-hello-log.log /tmp/hello.log 15
 cat /tmp/hello.log
 ```
 
-**The path is a trap.** `probe_open("hello-log", ...)` constructs
-`/data/probe-hello-log.log` (`common/probe.c:33-40`), but the payload's own
-`channel=` record still says `/data/probe-hello.log`
-(`payloads/hello-log/src/main.c:20`). Fetch the constructed path first; an older
-build wrote the shorter path (#14; `git show
-a896138:payloads/hello-log/src/main.c`), so try `/data/probe-hello.log` only if
-the first is absent. The record is wrong, not the file.
+**The path is now self-describing.** `probe_open("hello-log", ...)` opens
+`/data/probe-hello-log.log`, and the payload's own `channel=` record prints the
+path returned by `probe_path()` rather than rebuilding it from the probe name,
+so the record always names the file that exists. An older build wrote
+`/data/probe-hello.log` and printed that shorter path (#14); try it only when
+looking at an old capture.
 
 **Expected duration.** No timed loop; seconds. No hardware timing is recorded
 for this payload. Issue #2 describes the flat-file mechanism as proven by
@@ -896,15 +897,15 @@ convert one hang into several by retrying (`02-architecture.md:219-224`).
 |---|---|---|
 | records already written | yes | `probe_record()` flushes every line (`common/probe.c:64-80`) |
 | the verdict, if it was reached | yes | `probe_result()` writes it, flushes, `fsync`s and closes (`common/probe.c:82-115`) |
-| `tools/run.sh` transcript header | yes | host, port, ELF, size, sha256, status and timestamp are written before the send (`tools/run.sh:99-108`) |
+| `tools/run.sh` transcript header | yes | host, port, ELF, size, sha256, builder, SDK, firmware, status and timestamp are written before the send |
 | the `gpu-busy` marker | yes, if a GPU payload did not tear down | it is written before the first AGC call and removed only after a clean teardown (`02-architecture.md:127-133`; `common/gpu.c:63-85`) |
 | kernel log | only if it was being streamed or the ring still holds the tail | `klogsrv` is a ring buffer, not a persistent file (`06-investigation-log.md:56-58`) |
 | coredumps | only if a capture was already running | they are deleted within seconds; a later directory walk sees stale dirents, not the files (`06-investigation-log.md:228-239`) |
-| the previous run's log | **no** | at this commit `probe_open()` uses `O_TRUNC` (`common/probe.c:41`), despite `02-architecture.md:196-197` saying `O_APPEND`. Save each log before the next run |
+| the previous run's log | yes, unless something truncates it | `probe_open()` appends by default; the header records `log=append`. `tools/burn-in.sh` explicitly truncates over FTP before its run; a payload can instead ask for `PROBE_LOG_TRUNCATE`, which records `log=truncated` |
 
-The "previous log does not survive" point is the one that bites in practice. A
-second run of the same payload overwrites the first run's file. Copy it out
-before you rebuild or retry.
+The "previous log survives" rule is now the default. Still copy a log out when
+it is evidence you care about: an operator or a runner that explicitly truncates
+the target will replace it.
 
 ### 5.3 What must be cleared
 
@@ -916,9 +917,9 @@ before you rebuild or retry.
   (`common/gpu.c:49-61`). If it is still present on a freshly rebooted console
   and you are certain the stack is fresh, emptying it is safe, but do that only
   after the reboot: deleting it while the stack is wedged defeats the guard.
-- **The old log.** Truncate the target log before the next send, or at least
-  save it first; `probe_open()` would truncate it anyway
-  (`common/probe.c:41`).
+- **The old log.** It is appended to by default, so save or move it first if you
+  want a one-run file. `tools/burn-in.sh` truncates the target explicitly before
+  it starts; `hello-log` and the other payloads do not.
 - **One variable at a time.** Keep the config that hung and change one key per
   attempt. If you change size, seed and timeout together, you cannot tell which
   one mattered.
@@ -955,9 +956,9 @@ to replay the run.
 
 | thing | how to capture it | why it matters |
 |---|---|---|
-| builder | `make docker-info` prints the clang/lld/SDK state baked into the image (`docker/Dockerfile:55-60`); also record the image digest, for example with `docker images --digests ps5-hw-probe-build`. For a host build, `clang --version`. | a host clang 23 build is `UNIX - FreeBSD`, entry `0x0`; the container's clang 18 build is `UNIX - System V`, entry `0x64`, and only the latter resembles a published payload (`03-conventions.md:84-97`) |
-| SDK release | the release zip or tag you installed, from `PS5_SDK_URL` at image build time (`docker/Dockerfile:44-46`) or the URL used for the `~/ps5build` install (`03-conventions.md:74-78`) | `make docker-info` only says `sdk: present` (`docker/Dockerfile:55-60`); it does not name the release, so record it yourself |
-| firmware | the console's system software version; every hardware result here is 13.60 (`01-evidence.md:112`) | a verdict compared across firmware without it is meaningless (`03-conventions.md:99-107`; `02-architecture.md:237`) |
+| builder | `tools/run.sh` fills `builder=` from `PS5_BUILDER`, the container build-environment file, the `ps5-hw-probe-build` image id, or `clang --version`. Override it when you know a build came from somewhere else. | a host clang 23 build is `UNIX - FreeBSD`, entry `0x0`; the container's clang 18 build is `UNIX - System V`, entry `0x64`, and only the latter resembles a published payload (`03-conventions.md:84-97`) |
+| SDK release | `tools/run.sh` fills `sdk=` from `PS5_PAYLOAD_SDK` (or the usual install locations) and `sdk_version=` from `PS5_SDK_VERSION`; a release that cannot be identified is written as `unknown`. | a verdict built against a different SDK is not the same run |
+| firmware | `tools/run.sh --firmware V` or `PS5_FIRMWARE=V`; without it the header says `firmware=unknown`. Every hardware result here is 13.60 (`01-evidence.md:112`). | a verdict compared across firmware without it is meaningless (`03-conventions.md:99-107`; `02-architecture.md:237`) |
 
 Also record:
 
@@ -973,24 +974,25 @@ Also record:
 A transcript header that can be reproduced looks like this:
 
 ```text
-builder: ps5-hw-probe-build, image sha256:..., clang 18.1.8, lld 18.1.8
-sdk: ps5-payload-sdk <release tag or zip URL>
-firmware: 13.60
-elf: payloads/ram-pattern/ram-pattern.elf sha256=...
-config: size_mib=2048 passes=2 seed=24242
-host: 192.168.8.170
-timestamp: 2026-12-06T...
-result: RESULT: PASS
+host=192.168.8.170
+port=9021
+elf=payloads/ram-pattern/ram-pattern.elf
+size=...
+sha256=...
+builder=image=ps5-hw-probe-build id=sha256:..., clang 18.1.8, lld 18.1.8
+sdk=/opt/ps5-payload-sdk
+sdk_version=<release tag, or unknown>
+firmware=13.60
+status=ready
+timestamp=2026-12-06T...
 ```
 
-**Two gaps in the current tooling, so you are not surprised.** The payload's
-header line is `probe=<name> version=<semver>` only (`common/probe.c:54`); it
-does not write `fw=` even though the output contract shows one
-(`03-conventions.md:126`). `tools/run.sh` writes host, port, ELF, size, sha256,
-status and timestamp, but not the builder, SDK release or firmware
-(`tools/run.sh:99-108`), although `03-conventions.md:107` says it does. Attach
-the three identifiers by hand to every transcript until that changes. If you
-cannot name them, the result is not reproducible.
+`tools/run.sh` writes all of it; `--header-only` writes the same header without
+contacting a console. The payload's own header is `probe=<name>
+version=<semver>` followed by `log=append|truncated path=<resolved path>`, so the
+payload says which file it wrote while the transcript says which builder and
+console produced it. If a value cannot be named, it is `unknown`; a transcript
+with `unknown` is honest, not reproducible.
 
 When comparing runs, compare within one firmware version first; then compare the
 same builder, the same config and the same seed. The `first=` and `offset=`
