@@ -17,17 +17,30 @@
  *      writes seed + index into every word;
  *   4. submit, suspend, wait on a GPU-written completion marker under a bounded
  *      deadline, then verify the whole region from the CPU;
- *   5. repeat `dispatches` times (default 1, clamp 1..8), one dispatch per
- *      round, never more than one submission in flight.
+ *   5. repeat until the run ends: `seconds=0` makes one pass of `dispatches`
+ *      submissions (default 1); `seconds>0` keeps dispatching for that many
+ *      seconds. The full region is verified every `verify_every` dispatches
+ *      (default 1) and always after the last one. Never more than one
+ *      submission is in flight.
  *
- * Each round records
+ * Each dispatch records
  *
  *   dispatch=<n> groups=<n> size_mib=<n> submit=<rc> suspend=<rc> \
- *       fence_us=<n> mismatches=<n>
+ *       fence_us=<n> verified=<0|1> mismatches=<n>
  *
- * followed by the first eight bad offsets with expected/got and a 16-bucket
- * histogram of the whole region. The CPU prefill is repeated before every
- * dispatch, so round 2 is not "verified" by round 1's writes.
+ * A verified dispatch is followed by the first eight bad offsets with
+ * expected/got and a 16-bucket histogram of the whole region. The CPU prefill is
+ * repeated before every dispatch and the pattern seed rotates with the dispatch
+ * index (seed + index), so an earlier round's writes cannot satisfy a later
+ * one.
+ *
+ * A soak records `tick elapsed_s=<n> dispatches=<n> bytes=<n> mismatches=<n>`
+ * every `tick_s` (default 60) and a final
+ *
+ *   soak=size_mib=<n> dispatches=<n> bytes=<n> verified_bytes=<n> \
+ *       seconds=<n> throughput_mib_s=<n> mismatches=<n>
+ *
+ * before the verdict, so a hang still leaves a readable tail.
  *
  * The shader (src/compute_fill.s) is assembled at payload build time with
  * llvm-mc-18 / llvm-objcopy-18 — see the Makefile and docs/02-architecture.md,
@@ -36,8 +49,9 @@
  *
  * The loader passes no argv, so configuration comes from
  * /data/ps5-hw-probe/vram-pattern.conf (see config.h): optional size_mib,
- * dispatches, seed, fence_timeout_ms, init_timeout_ms and teardown_call lines.
- * Defaults stand when the file is absent or a key is missing.
+ * dispatches, seconds, tick_s, verify_every, seed, fence_timeout_ms,
+ * init_timeout_ms and teardown_call lines. Defaults stand when the file is
+ * absent or a key is missing.
  *
  * Non-destructive: only the direct-memory regions this process allocated are
  * written. The verdict is written by common/probe.c; this file returns from
@@ -69,10 +83,11 @@
 #include "../../../common/gpu.h"
 #include "../../../common/probe.h"
 #include "config.h"
+#include "soak.h"
 #include "vram.h"
 
 #define CONFIG_PATH "/data/ps5-hw-probe/vram-pattern.conf"
-#define VERSION "0.2.0"
+#define VERSION "0.3.0"
 
 /* 16 KiB alignment, matching gpu-smoke's reference allocation. */
 #define ALIGNMENT 0x4000u
@@ -261,15 +276,19 @@ int main(void)
     void *control = NULL;
     size_t surface_bytes = 0;
     size_t used_mib = 0;
+    vram_params *params = NULL;
     uint32_t fill_seed = 0;
     unsigned long groups = 0;
     unsigned completed = 0;
     unsigned submit_errors = 0;
-    size_t total_mismatches = 0;
+    uint64_t total_mismatches = 0;
     int timed_out = 0;
     int watchdog_logged = 0;
     size_t code_bytes;
-    unsigned d;
+    vram_soak_config soak_cfg;
+    vram_soak_state soak_state;
+    uint64_t run_start_us = 0;
+    struct timespec start_ts;
 
     if (probe_open("vram-pattern", VERSION) != 0) {
         return 1;
@@ -280,16 +299,31 @@ int main(void)
         probe_record("config=error path=%s", CONFIG_PATH);
         return probe_result(-1, "cannot read %s", CONFIG_PATH);
     }
-    probe_record("config=size_mib=%lu dispatches=%u seed=%lu "
+    probe_record("config=size_mib=%lu requested_size_mib=%llu dispatches=%u "
+                 "seconds=%u tick_s=%u verify_every=%u seed=%lu "
                  "fence_timeout_ms=%u init_timeout_ms=%u teardown_call=%u "
                  "rejected=%lu",
-                 (unsigned long)cfg.size_mib, cfg.dispatches,
+                 (unsigned long)cfg.size_mib,
+                 (unsigned long long)cfg.requested_size_mib, cfg.dispatches,
+                 cfg.seconds, cfg.tick_s, cfg.verify_every,
                  (unsigned long)cfg.seed, cfg.fence_timeout_ms,
                  cfg.init_timeout_ms, cfg.teardown_call,
                  (unsigned long)rejected);
+    probe_record("requested=%llu effective_mib=%lu",
+                 (unsigned long long)cfg.requested_size_mib,
+                 (unsigned long)cfg.size_mib);
+    if (cfg.requested_size_mib > VRAM_CONFIG_CASTATION_TIMEOUT_MIB) {
+        probe_record("warning=size_over_32 requested_mib=%llu "
+                     "effective_mib=%lu reference=castation/gpu_memory.cpp "
+                     "reference_mib=32 "
+                     "note=32MiB-timed-out-on-every-submission "
+                     "expected_failure=1",
+                     (unsigned long long)cfg.requested_size_mib,
+                     (unsigned long)cfg.size_mib);
+    }
 
     fill_seed = vram_fill_seed(cfg.seed);
-    probe_record("pattern=seed=0x%08x formula=seed+index",
+    probe_record("pattern=seed=0x%08x formula=seed+index rotation=per-dispatch",
                  (unsigned)fill_seed);
 
     /* Precondition: refuse if a previous run wedged and failed to clear the
@@ -456,22 +490,35 @@ int main(void)
         gpu_teardown_and_clear(agc, driver, cfg.teardown_call);
         return probe_result(-1, "surface size cannot be dispatched");
     }
-    {
-        vram_params *params =
-            (vram_params *)((unsigned char *)control + PARAM_OFFSET);
+    params = (vram_params *)((unsigned char *)control + PARAM_OFFSET);
+    params->base = (uint64_t)(uintptr_t)surface;
+    params->seed = fill_seed;
+    params->count = (uint32_t)(surface_bytes / sizeof(uint32_t));
+    probe_record("dispatch_plan groups=%lu words=%u threads_per_group=%u "
+                 "seconds=%u tick_s=%u verify_every=%u",
+                 groups, params->count, (unsigned)VRAM_WORDS_PER_GROUP,
+                 cfg.seconds, cfg.tick_s, cfg.verify_every);
 
-        params->base = (uint64_t)(uintptr_t)surface;
-        params->seed = fill_seed;
-        params->count = (uint32_t)(surface_bytes / sizeof(uint32_t));
-        probe_record("dispatch_plan groups=%lu words=%u threads_per_group=%u",
-                     groups, params->count, (unsigned)VRAM_WORDS_PER_GROUP);
-    }
+    soak_cfg.seconds = cfg.seconds;
+    soak_cfg.dispatches = cfg.dispatches;
+    soak_cfg.tick_s = cfg.tick_s;
+    soak_cfg.verify_every = cfg.verify_every;
+    clock_gettime(CLOCK_MONOTONIC, &start_ts);
+    run_start_us = (uint64_t)start_ts.tv_sec * 1000000ULL +
+                   (uint64_t)start_ts.tv_nsec / 1000ULL;
+    vram_soak_init(&soak_state, &soak_cfg, run_start_us);
 
-    /* 6. Dispatch rounds: one dispatch per round, submit -> suspend -> bounded
-     * fence -> CPU verify of the whole region. The suspend point is called
+    /* 6. Dispatch until the run ends: submit -> suspend -> bounded fence, then
+     * a full-region CPU verify when due. The suspend point is called
      * immediately after every accepted submit by gpu_submit_then_suspend;
-     * without it only the first submission executes. */
-    for (d = 1; d <= cfg.dispatches; d++) {
+     * without it only the first submission executes. The pattern seed rotates
+     * with the dispatch index, and the CPU prefill is rewritten, so a value
+     * left behind by an earlier dispatch cannot satisfy this one. */
+    for (;;) {
+        const uint64_t dispatch_index = soak_state.dispatches;
+        const unsigned d = (unsigned)(dispatch_index + 1u);
+        const uint32_t dispatch_seed =
+            vram_dispatch_seed(cfg.seed, dispatch_index);
         uint32_t fence_value = FENCE_MARKER_BASE + d;
         volatile uint32_t *completion =
             (volatile uint32_t *)((unsigned char *)control + MARKER_OFFSET);
@@ -483,11 +530,12 @@ int main(void)
         int suspend_rc = 0;
         int fenced = 0;
         uint64_t fence_us = 0;
-        size_t i;
+        int done;
+        int verify;
+        size_t verify_mismatches = 0;
 
-        /* Each round starts from a known-wrong region: a successful round 1
-         * must not mask a dispatch that did nothing in round 2. */
-        vram_prefill(surface, surface_bytes, fill_seed);
+        vram_prefill(surface, surface_bytes, dispatch_seed);
+        params->seed = dispatch_seed;
         *completion = ~fence_value;
 
         cmd_words = build_commands(cmd, (uintptr_t)((unsigned char *)control +
@@ -531,45 +579,88 @@ int main(void)
                 timed_out = 1;
             }
         }
+        vram_soak_note_dispatch(&soak_state, surface_bytes);
 
-        vram_verify_fill(surface, surface_bytes, fill_seed, &ver);
-        total_mismatches += ver.mismatches;
+        {
+            struct timespec now_ts;
+            uint64_t now_us;
+
+            clock_gettime(CLOCK_MONOTONIC, &now_ts);
+            now_us = (uint64_t)now_ts.tv_sec * 1000000ULL +
+                     (uint64_t)now_ts.tv_nsec / 1000ULL;
+            done = vram_soak_done(&soak_state, &soak_cfg, now_us);
+            if (rc != 0 || !fenced) {
+                done = 1; /* never submit again over unknown state */
+            }
+            verify = vram_soak_verify_due(&soak_state, &soak_cfg, done);
+        }
+
+        if (verify) {
+            size_t i;
+
+            vram_verify_fill(surface, surface_bytes, dispatch_seed, &ver);
+            verify_mismatches = ver.mismatches;
+            total_mismatches += (uint64_t)ver.mismatches;
+            vram_soak_note_verify(&soak_state, surface_bytes,
+                                  (uint64_t)ver.mismatches);
+
+            for (i = 0; i < ver.bad_count; i++) {
+                probe_record("bad dispatch=%u offset=0x%lx expected=0x%08x "
+                             "got=0x%08x",
+                             d, (unsigned long)ver.bad[i].offset,
+                             (unsigned)ver.bad[i].expected,
+                             (unsigned)ver.bad[i].got);
+            }
+            for (i = 0; i < VRAM_HISTOGRAM_BUCKETS; i++) {
+                size_t lo = (size_t)(((uint64_t)surface_bytes * i) /
+                                     VRAM_HISTOGRAM_BUCKETS);
+                size_t hi = (size_t)(((uint64_t)surface_bytes * (i + 1u)) /
+                                     VRAM_HISTOGRAM_BUCKETS);
+
+                probe_record("histogram dispatch=%u bucket=%lu "
+                             "offset=0x%lx-0x%lx count=%lu",
+                             d, (unsigned long)i, (unsigned long)lo,
+                             (unsigned long)hi,
+                             (unsigned long)ver.histogram[i]);
+            }
+        }
 
         probe_record("dispatch=%u groups=%lu size_mib=%lu submit=0x%08x "
-                     "suspend=0x%08x fence_us=%llu mismatches=%lu",
+                     "suspend=0x%08x fence_us=%llu verified=%d mismatches=%lu",
                      d, groups, (unsigned long)used_mib, (unsigned)rc,
                      (unsigned)suspend_rc, (unsigned long long)fence_us,
-                     (unsigned long)ver.mismatches);
+                     verify, (unsigned long)verify_mismatches);
 
-        for (i = 0; i < ver.bad_count; i++) {
-            probe_record("bad dispatch=%u offset=0x%lx expected=0x%08x "
-                         "got=0x%08x",
-                         d, (unsigned long)ver.bad[i].offset,
-                         (unsigned)ver.bad[i].expected,
-                         (unsigned)ver.bad[i].got);
+        {
+            struct timespec now_ts;
+            uint64_t now_us;
+            uint64_t tick_elapsed_us;
+
+            clock_gettime(CLOCK_MONOTONIC, &now_ts);
+            now_us = (uint64_t)now_ts.tv_sec * 1000000ULL +
+                     (uint64_t)now_ts.tv_nsec / 1000ULL;
+            while (vram_soak_tick_due(&soak_state, now_us,
+                                      &tick_elapsed_us)) {
+                probe_record("tick elapsed_s=%lu dispatches=%llu bytes=%llu "
+                             "mismatches=%llu",
+                             (unsigned long)(tick_elapsed_us / 1000000ULL),
+                             (unsigned long long)soak_state.dispatches,
+                             (unsigned long long)soak_state.bytes,
+                             (unsigned long long)soak_state.mismatches);
+            }
         }
-        for (i = 0; i < VRAM_HISTOGRAM_BUCKETS; i++) {
-            size_t lo = (size_t)(((uint64_t)surface_bytes * i) /
-                                 VRAM_HISTOGRAM_BUCKETS);
-            size_t hi = (size_t)(((uint64_t)surface_bytes * (i + 1u)) /
-                                 VRAM_HISTOGRAM_BUCKETS);
 
-            probe_record("histogram dispatch=%u bucket=%lu offset=0x%lx-0x%lx "
-                         "count=%lu",
-                         d, (unsigned long)i, (unsigned long)lo,
-                         (unsigned long)hi,
-                         (unsigned long)ver.histogram[i]);
-        }
-
-        if (rc != 0 || !fenced) {
-            break; /* do not submit again over unknown state */
+        if (done) {
+            break;
         }
     }
 
-    probe_record("summary dispatches=%u completed=%u size_mib=%lu groups=%lu "
-                 "mismatches=%lu submit_errors=%u fence_timeout=%d",
-                 cfg.dispatches, completed, (unsigned long)used_mib, groups,
-                 (unsigned long)total_mismatches, submit_errors, timed_out);
+    probe_record("summary dispatches=%llu completed=%u size_mib=%lu groups=%lu "
+                 "mismatches=%llu submit_errors=%u fence_timeout=%d",
+                 (unsigned long long)soak_state.dispatches, completed,
+                 (unsigned long)used_mib, groups,
+                 (unsigned long long)total_mismatches, submit_errors,
+                 timed_out);
 
     /* Only release the mappings when the GPU is known idle: a fence timeout
      * means a submission may still be in flight (docs/07-agc-spike.md §6). On
@@ -585,10 +676,36 @@ int main(void)
     }
 
     {
-        size_t errors = total_mismatches + (size_t)submit_errors +
-                        (timed_out ? 1u : 0u);
-        int failed = errors > (size_t)INT_MAX ? INT_MAX : (int)errors;
+        struct timespec now_ts;
+        uint64_t now_us;
+        unsigned long elapsed_s;
+        unsigned long mib_s;
+        uint64_t errors64;
 
-        return probe_result(failed, NULL);
+        clock_gettime(CLOCK_MONOTONIC, &now_ts);
+        now_us = (uint64_t)now_ts.tv_sec * 1000000ULL +
+                 (uint64_t)now_ts.tv_nsec / 1000ULL;
+        elapsed_s = now_us > run_start_us
+                        ? (unsigned long)((now_us - run_start_us) / 1000000ULL)
+                        : 0ul;
+        mib_s = vram_soak_throughput_mib_s(&soak_state, now_us);
+
+        probe_record("soak=size_mib=%lu dispatches=%llu bytes=%llu "
+                     "verified_bytes=%llu seconds=%lu throughput_mib_s=%lu "
+                     "mismatches=%llu",
+                     (unsigned long)used_mib,
+                     (unsigned long long)soak_state.dispatches,
+                     (unsigned long long)soak_state.bytes,
+                     (unsigned long long)soak_state.verified_bytes, elapsed_s,
+                     mib_s,
+                     (unsigned long long)soak_state.mismatches);
+
+        errors64 = total_mismatches + (uint64_t)submit_errors +
+                   (timed_out ? 1u : 0u);
+        {
+            int failed = errors64 > (uint64_t)INT_MAX ? INT_MAX : (int)errors64;
+
+            return probe_result(failed, NULL);
+        }
     }
 }

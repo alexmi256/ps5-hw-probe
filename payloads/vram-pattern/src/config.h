@@ -16,7 +16,10 @@
  *
  * The default is the smallest region the compute path has evidence for: one
  * dispatch over 1 MiB. Growing the region is an explicit experiment, not a
- * default (issue #35; castation's gpu_memory.cpp saw 32 MiB time out).
+ * default (issue #35; castation's gpu_memory.cpp saw 32 MiB time out). The
+ * clamp now reaches 64 MiB (issue #38) so the boundary can be measured; the
+ * payload records the requested size separately and flags a request above the
+ * 32 MiB castation saw fail, instead of silently treating it as safe.
  */
 
 #include <stddef.h>
@@ -24,9 +27,15 @@
 
 /* Clamp bounds. A value outside these is pulled back to the boundary. */
 #define VRAM_CONFIG_SIZE_MIB_MIN 1u
-#define VRAM_CONFIG_SIZE_MIB_MAX 4u
+#define VRAM_CONFIG_SIZE_MIB_MAX 64u
 #define VRAM_CONFIG_DISPATCHES_MIN 1u
 #define VRAM_CONFIG_DISPATCHES_MAX 8u
+#define VRAM_CONFIG_SECONDS_MIN 0u
+#define VRAM_CONFIG_SECONDS_MAX 86400u
+#define VRAM_CONFIG_TICK_S_MIN 1u
+#define VRAM_CONFIG_TICK_S_MAX 86400u
+#define VRAM_CONFIG_VERIFY_EVERY_MIN 1u
+#define VRAM_CONFIG_VERIFY_EVERY_MAX 1024u
 #define VRAM_CONFIG_FENCE_TIMEOUT_MS_MIN 1u
 #define VRAM_CONFIG_FENCE_TIMEOUT_MS_MAX 60000u
 #define VRAM_CONFIG_INIT_TIMEOUT_MS_MIN 1u
@@ -34,17 +43,30 @@
 #define VRAM_CONFIG_TEARDOWN_CALL_MIN 0u
 #define VRAM_CONFIG_TEARDOWN_CALL_MAX 1u
 
+/* castation's gpu_memory.cpp found 32 MiB time out on every submission with
+ * the dispatch held identical to a working 1 MiB run. A larger request is
+ * allowed for measurement, but it is not a safe default and the payload says
+ * so. */
+#define VRAM_CONFIG_CASTATION_TIMEOUT_MIB 32ull
+
 /* Defaults, applied when the file is absent or a key is missing. */
 #define VRAM_CONFIG_DEFAULT_SIZE_MIB 1u
 #define VRAM_CONFIG_DEFAULT_DISPATCHES 1u
+#define VRAM_CONFIG_DEFAULT_SECONDS 0u
+#define VRAM_CONFIG_DEFAULT_TICK_S 60u
+#define VRAM_CONFIG_DEFAULT_VERIFY_EVERY 1u
 #define VRAM_CONFIG_DEFAULT_SEED 24242ull
 #define VRAM_CONFIG_DEFAULT_FENCE_TIMEOUT_MS 5000u
 #define VRAM_CONFIG_DEFAULT_INIT_TIMEOUT_MS 5000u
 #define VRAM_CONFIG_DEFAULT_TEARDOWN_CALL 0u
 
 typedef struct {
-    size_t size_mib;         /* requested allocation size, MiB */
-    unsigned dispatches;     /* compute dispatches, each verified */
+    uint64_t requested_size_mib; /* size_mib as written, before clamping */
+    size_t size_mib;         /* effective allocation request, MiB */
+    unsigned dispatches;     /* submissions in a single pass (seconds == 0) */
+    unsigned seconds;        /* soak duration, s; 0 = single pass */
+    unsigned tick_s;         /* seconds between tick records */
+    unsigned verify_every;   /* verify the full region every N dispatches */
     uint64_t seed;           /* PRNG seed for the GPU pattern */
     unsigned fence_timeout_ms; /* completion-marker poll deadline, ms */
     unsigned init_timeout_ms;  /* AGC init watchdog deadline, ms */
@@ -62,8 +84,12 @@ void vram_config_init(vram_config *cfg);
  *  -1  a recognised key carried a value that is not an unsigned integer; the
  *      field is left unchanged.
  *
- * size_mib is clamped to [VRAM_CONFIG_SIZE_MIB_MIN, VRAM_CONFIG_SIZE_MIB_MAX],
- * dispatches to [VRAM_CONFIG_DISPATCHES_MIN, VRAM_CONFIG_DISPATCHES_MAX],
+ * size_mib is kept as requested_size_mib and clamped to
+ * [VRAM_CONFIG_SIZE_MIB_MIN, VRAM_CONFIG_SIZE_MIB_MAX]; dispatches to
+ * [VRAM_CONFIG_DISPATCHES_MIN, VRAM_CONFIG_DISPATCHES_MAX]; seconds to
+ * [VRAM_CONFIG_SECONDS_MIN, VRAM_CONFIG_SECONDS_MAX] (0 means single pass);
+ * tick_s to [VRAM_CONFIG_TICK_S_MIN, VRAM_CONFIG_TICK_S_MAX]; verify_every to
+ * [VRAM_CONFIG_VERIFY_EVERY_MIN, VRAM_CONFIG_VERIFY_EVERY_MAX];
  * fence_timeout_ms to [VRAM_CONFIG_FENCE_TIMEOUT_MS_MIN,
  * VRAM_CONFIG_FENCE_TIMEOUT_MS_MAX]; init_timeout_ms is clamped to
  * [VRAM_CONFIG_INIT_TIMEOUT_MS_MIN, VRAM_CONFIG_INIT_TIMEOUT_MS_MAX];

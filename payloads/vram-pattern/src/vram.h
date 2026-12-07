@@ -45,6 +45,14 @@ typedef struct {
  */
 uint32_t vram_fill_seed(uint64_t seed);
 
+/*
+ * The seed for one 0-based dispatch: the folded base seed plus the dispatch
+ * index, modulo 2^32. A soak rotates this every submission, so a value left
+ * behind by an earlier dispatch cannot match the expected pattern of a later
+ * one.
+ */
+uint32_t vram_dispatch_seed(uint64_t seed, uint64_t dispatch_index);
+
 /* The value the GPU must write into word `index` (wraps modulo 2^32). */
 uint32_t vram_fill_word(uint32_t seed, size_t index);
 

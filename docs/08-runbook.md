@@ -680,16 +680,19 @@ if get /data/ps5-hw-probe/gpu-busy /tmp/gpu-busy 2>/dev/null && [ -s /tmp/gpu-bu
 fi
 ```
 
-**Configure.** Defaults are 1 MiB, one dispatch, fence 5000 ms, init watchdog
-5000 ms and no teardown calls (`payloads/vram-pattern/src/config.h`). Grow
-`size_mib` only as an explicit experiment: it is clamped to 1..4, because
-castation's `gpu_memory.cpp` saw 1 MiB work while 32 MiB made every submission
-time out with the dispatch held identical.
+**Configure.** Defaults are 1 MiB, one dispatch, `seconds=0` (single pass),
+`tick_s=60`, `verify_every=1`, fence 5000 ms, init watchdog 5000 ms and no
+teardown calls (`payloads/vram-pattern/src/config.h`). `size_mib` is clamped to
+1..64; a request above 32 MiB is allowed for measuring the threshold but writes
+a warning record, because castation's `gpu_memory.cpp` saw 1 MiB work while
+32 MiB made every submission time out with the dispatch held identical.
 
 ```bash
 cat > /tmp/vram-pattern.conf <<'EOF'
-size_mib=1
-dispatches=1
+size_mib=4
+seconds=3600
+tick_s=60
+verify_every=1
 seed=24242
 fence_timeout_ms=5000
 init_timeout_ms=5000
@@ -697,6 +700,10 @@ teardown_call=0
 EOF
 put /data/ps5-hw-probe/vram-pattern.conf /tmp/vram-pattern.conf
 ```
+
+For a long run, use `tools/vram-burn-in.sh configs/vram-soak-1h.conf` or
+`configs/vram-soak-8h.conf`; it uploads the profile, launches the payload,
+prints ticks and checks the final `RESULT:` line and transcript header.
 
 **Run and fetch.**
 
@@ -721,13 +728,13 @@ wait is a guard, not an expectation.
 | `RESULT: FAIL n errors` | a mismatch, a submit error, or a fence timeout; `bad dispatch=... offset=... expected=... got=...` and `histogram ... count=...` say where (`payloads/vram-pattern/src/vram.c`) |
 | `RESULT: SKIP ...` | the test did not run: busy marker, modules/entry points missing, shader binary missing or too large, allocation or map refused, AGC init refused, or `AGC init stalled` / `submit stalled` from the watchdog |
 
-**What a PASS would not prove.** It would prove GPU writes across one 1 MiB
+**What a PASS would not prove.** It would prove GPU writes across the tested
 allocation at one word per thread, verified by the CPU. It would not exercise
-GPU **reads** of that surface, compiled shaders or draws, sustained traffic
-(`vram-soak`, #10), or regions larger than `size_mib` (1..4 MiB) until those are
-run explicitly. The crash evidence includes GPU read faults as well as write
-faults (`01-evidence.md:49-59`), so a PASS here would not close the whole GPU
-question even after it runs.
+GPU **reads** of that surface, compiled shaders or draws, or regions larger than
+the `size_mib` actually allocated. A soak PASS proves sustained traffic over that
+one allocation, not every address on the console. The crash evidence includes GPU
+read faults as well as write faults (`01-evidence.md:49-59`), so a PASS here
+would not close the whole GPU question even after it runs.
 
 **Lines that matter.**
 
@@ -742,12 +749,14 @@ question even after it runs.
 | `surface=allocate=...` / `surface=map=...` | the pattern surface exists |
 | `control=allocate=...` / `control=map=...` | shader, parameters and command words exist separately |
 | `shader=bytes=... builder=llvm-mc-18` | the embedded shader is present |
-| `dispatch_plan groups=... words=... threads_per_group=64` | how many words and groups |
+| `dispatch_plan groups=... words=... threads_per_group=64 seconds=... tick_s=... verify_every=...` | how many words and groups, and the soak schedule |
 | `submit dispatch=<n> rc=pending` | written before the call; if this is the last line, this is the call that blocked |
-| `dispatch=<n> groups=... size_mib=... submit=0x... suspend=0x... fence_us=... mismatches=...` | one round: call results, completion time and mismatch count |
+| `dispatch=<n> groups=... size_mib=... submit=0x... suspend=0x... fence_us=... verified=<0\|1> mismatches=...` | one submission: call results, completion time and (when verified) mismatch count |
 | `bad dispatch=... offset=... expected=... got=...` | the first eight failing words |
 | `histogram dispatch=... bucket=... offset=...-... count=...` | a wandering fault or a single region |
+| `tick elapsed_s=... dispatches=... bytes=... mismatches=...` | cumulative progress every `tick_s`, so a hang leaves a readable tail |
 | `summary dispatches=... completed=... size_mib=... groups=... mismatches=... submit_errors=... fence_timeout=...` | the run totals |
+| `soak=size_mib=... dispatches=... bytes=... verified_bytes=... seconds=... throughput_mib_s=... mismatches=...` | the final totals and measured dispatch throughput |
 | `gpu-busy=kept reason=fence-timeout` | the stack may be wedged; reboot |
 | `RESULT: ...` | the verdict |
 
@@ -835,11 +844,11 @@ lives in the driver, firmware or a title-specific path. That is a different
 repair conversation from "replace the board". Three qualifications matter before
 anyone writes that conclusion:
 
-1. **"Every test" is not true yet.** `vram-pattern` has no completed hardware
-   run (#26, #27) and `vram-soak` is still open (#10). Today the accurate
-   statement is: CPU-side memory passes (`ram-pattern`, `ram-soak`) and one GPU
-   submission passes (`gpu-smoke`); GPU-side memory is untested. Do not promote
-   that to "all tests pass".
+1. **"Every test" is not true yet.** `vram-pattern` has no completed long
+   hardware run and the `vram-soak` profiles have no recorded run (#38). Today
+   the accurate statement is: CPU-side memory passes (`ram-pattern`,
+   `ram-soak`), the compute dispatch path passes repeated submissions, and the
+   GPU-side long soak is untested. Do not promote that to "all tests pass".
 2. **The coverage is bounded even when every test passes.** The recorded memory
    runs own 2 GiB, 12.5% of a 16 GiB console (`configs/README.md:38-46`); they
    repeat one allocation rather than covering every address. `vram-pattern`
@@ -1010,9 +1019,11 @@ run; the seed is printed so it can be replayed (`00-brief.md:34`).
 
 ## 7. What this runbook does not cover
 
-- **`vram-soak`.** It is still open (#10) and has no implementation in this
-  tree that this runbook can document. The delivery plan lists it as the last
-  M4 test (`04-delivery-plan.md:29`; `README.md:67`).
+- **`vram-soak` hardware evidence.** The soak mode now lives in
+  `payloads/vram-pattern`, with 1-hour and 8-hour profiles in `configs/` and
+  `tools/vram-burn-in.sh` to run them, but no completed long hardware run has
+  been recorded yet (#38). The delivery plan lists it as the last M4 test
+  (`04-delivery-plan.md:29`).
 - **Drawing and shaders.** None of the current tests compile or run a shader;
   `gpu-smoke` and `gpu-soak` submit `WRITE_DATA` packets only
   (`02-architecture.md:104-112`; #7). A shader test would need

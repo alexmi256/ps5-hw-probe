@@ -20,6 +20,11 @@ uint32_t vram_fill_seed(uint64_t seed)
     return (uint32_t)(x >> 32);
 }
 
+uint32_t vram_dispatch_seed(uint64_t seed, uint64_t dispatch_index)
+{
+    return vram_fill_seed(seed) + (uint32_t)dispatch_index;
+}
+
 uint32_t vram_fill_word(uint32_t seed, size_t index)
 {
     /* Word i names its own index on top of the seed. A constant fill is blind

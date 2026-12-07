@@ -16,6 +16,7 @@ ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 PS5_STATUS="$ROOT/tools/ps5-status.sh"
 RUN="$ROOT/tools/run.sh"
 BURN_IN="$ROOT/tools/burn-in.sh"
+VRAM_BURN_IN="$ROOT/tools/vram-burn-in.sh"
 
 failures=0
 
@@ -163,8 +164,28 @@ case "$burn_out" in
     *) fail "burn-in.sh refusal message does not explain the console is not ready" ;;
 esac
 
+# 4. vram-burn-in.sh has the same pre-flight contract: against a bogus host it
+#    must refuse (2 or 3) before uploading, launching or polling.
+printf 'size_mib=4\nseconds=60\ntick_s=60\nverify_every=1\n' > "$tmp/vram-burnin.conf"
+
+set +e
+vram_out="$(timeout 20 bash "$VRAM_BURN_IN" "$tmp/vram-burnin.conf" \
+    --host 127.0.0.1 --poll 1 2>&1)"
+rc=$?
+set -e
+case "$rc" in
+    2|3) : ;;
+    124) fail "vram-burn-in.sh hung past 20s against 127.0.0.1" ;;
+    *)   fail "vram-burn-in.sh exited $rc against 127.0.0.1 (want 2 or 3)" ;;
+esac
+
+case "$vram_out" in
+    *"not ready"*) : ;;
+    *) fail "vram-burn-in.sh refusal message does not explain the console is not ready" ;;
+esac
+
 if [ "$failures" -eq 0 ]; then
-    printf 'tools: ps5-status + run.sh + burn-in.sh smoke test OK\n'
+    printf 'tools: ps5-status + run.sh + burn-in.sh + vram-burn-in.sh smoke test OK\n'
     exit 0
 fi
 printf '%d check(s) failed\n' "$failures" >&2
