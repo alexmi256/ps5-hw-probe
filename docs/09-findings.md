@@ -32,13 +32,17 @@ payloads and are not dated in the source.
 | Crash records | `0xa0d0c005` page faults in both directions across two titles, with impossible virtual addresses | n/a (title allocations) | **indicated** that the fault is in address translation or the memory holding it |
 | 64 MiB VRAM allocation | `0x80020023`; the ladder fell back to 32 MiB | 32 MiB, 0.2 % | **unreachable by this method** beyond 32 MiB |
 | First-party max-load diagnostic | QA Inspection Max Load: mean 274.3 W, peak 284.5 W for 10.5 min, no faults; GDDR6 Inspection: mean 111.4 W | n/a (whole-console telemetry, not a memory window) | **established** for the load levels measured |
+| Control: a light title | PPSA04354 ran 54.8 min at mean 55.5 W (45.3-58.6), 36-39 C, GPU domains at 2.230 GHz, no fault | 1 title, ~1 hour | **established** |
+| Output resolution vs load | GotG at 720p output drew 199.3-201.3 W, the same as its default 197-218 W, and still faulted (2.2 min) | 1 title | **established** that output resolution does not reduce the workload |
+| Title GPU path | A Vulkan title (PPSA99130, RADV/AGC) ran all 16 samples clean: 36.3-66.0 W per sample, 0 faults | 1 title, 16 samples | **established** |
+| Our own stress title | 106.8 min capture, 5,220 samples above 200 W, peak 257.1 W, 72 C, GPU clock 2.000-2.230 GHz, 0 faults; 2048 MiB/s allocation churn for 414 rounds with 0 failures | up to 2048 MiB per allocation, 2048 MiB/s churn | **established** that these levels do not reproduce the fault |
 
 Coverage is the window a result actually tested, not a verdict on the package.
-The multi-segment and multi-region payloads added in #56, and the flexible-memory
-probe/soak added in #58, widen that window but have not yet been run on the
-console; their figures below are the coverage they would report, not new
-hardware results. The 4 GiB/6 GiB direct-memory ceiling is a measured allocator
-limit, not a clean-run coverage row.
+The multi-segment and multi-region payloads added in #56 have been run: the RAM
+ceiling reached **6144 MiB (37.5 %)** and verified clean, and the flexible-memory
+probe and soak added in #58 were run too - they failed (section 1), which is why
+the figure did not improve. The 4 GiB/6 GiB direct-memory ceiling is a measured
+allocator limit, not a clean-run coverage row.
 
 ---
 
@@ -96,11 +100,24 @@ with `sceKernelReleaseFlexibleMemory` on every exit path. `configs/ram-soak-1h-f
 is 8 x 256 MiB, so its ceiling is **2048 MiB (12.5 %)** if all eight chunks map,
 and the summary prints the smaller figure it actually reached.
 
-**No console transcript exists for the probe or the flexible soak yet.** The
-rows above that cite 4 GiB/6 GiB are allocator ceilings measured before this
-code; they are not a flexible-memory result. The flexible profile's coverage
-figure is therefore a plan, not a measurement, until `mem-probe` and the 1-hour
-run are recorded.
+**Measured on the console (FW 13.60).** `mem-probe` reports
+`configured=8192 MiB`, `available=8159 MiB`, one 256 MiB map/release succeeding,
+and `direct_memory_size=0`. Two flexible soaks then failed in a way that is
+itself the result:
+
+| request | outcome |
+|---|---|
+| 8 x 1000 MiB (8000 MiB) | blocked on the first chunk, **no `chunk=` line at all**; kernel `FMEM allocation timeout` + `LOW FMEM` every 20 s; `ftpsrv` and `ps5-exporter` both died; swap climbed |
+| 6 x 1000 MiB (6000 MiB, fresh boot) | blocked on the first chunk; `LOW FMEM timed-out 426 pages` |
+| 8 x 2048 MiB direct (comparison) | 3 segments obtained = **6144 MiB, PASS**, 30 418 927 616 B written, 30 064 771 072 B verified, 0 errors |
+
+So `AvailableFlexibleMemorySize` is not headroom: asking for 8000 MiB of an
+8159 MiB pool starves the system it is meant for. A large flexible chunk blocks
+rather than failing, which hangs the payload inside
+`sceKernelMapFlexibleMemory`. **Coverage stays at 6144 MiB (37.5 %) reached
+through the direct path**; the flexible pool cannot beat it, because `segments`
+is clamped at 8 and a small enough chunk (256 MiB) tops out at 2048 MiB
+(issue #67).
 
 ### Indicated
 
@@ -522,6 +539,85 @@ the remaining memory and address-translation hypotheses in
 
 ---
 
+## 10. Load tests: control, title path and stress
+
+**Grade: established** for the levels and durations measured; the fault was not
+reproduced at any of them.
+
+The question this section answers is narrow: can this console be loaded past the
+point where real titles fail, with something we control? The titles fail at
+**197-218 W** with GPU clock domain 20 at ~2.22 GHz, after 3.5 s to 22.7 min.
+
+### Established
+
+- **A light title is a usable control.** `PPSA04354` (a 2D title) ran **54.8 min**
+  at 45.3-58.6 W (mean 55.5), 36-39 C, with GPU domains 20 and 25 held at
+  **2.230 GHz** throughout, and no fault. So a title can hold maximum GPU clock
+  at a quarter of the failing power. (`captures/control-light`)
+- **Output resolution is not a lever on the workload.** The failing title
+  `PPSA01748` with output set to **720p** drew **199.3-201.3 W** - the same as
+  its default-settings 197-218 W - held domain 20 at 2.22 GHz, and faulted after
+  **2.2 min** at 200.9 W, 65 C, `VA 0x000000000189c000`. It renders internally
+  and downsamples, so the setting changes the picture, not the work.
+  (`captures/low-load/fault-20261207T203712Z`)
+- **The title GPU path itself is sound.** A Vulkan title built against RADV and
+  linked into a real title (`PPSA99130`, 16 samples) ran every sample clean:
+  `computeparticles` 36.3 W, `deferred` 44.7 W, `instancing` 65.2 W,
+  `rayquery` 66.0 W, 15.1 min total, peak 89.1 W at sample transitions, 0 faults.
+  It also drove **1199 AGC submissions with the suspend path live**
+  (`suspend_ms=10.4`), which is the path our own payloads stall on (#33).
+  (`captures/vulkan-samples`)
+- **A configurable stress sample passed the failing regime.** A sample built into
+  that title takes instances (1k-100k by indirect draw), scene recordings per
+  frame (1-16), shadows (off / shadow map / ray query), a compute fill and
+  allocation churn:
+
+  | configuration | power | fps | GPU clock |
+  |---|---|---|---|
+  | 12,288 objects, 1 draw | 67.6 W | 120 | 2.230 GHz |
+  | 100,000 objects, 1 draw | 150-175 W | 120 | 2.230 GHz |
+  | 100,000 objects, 4 draws | 234 W | 90-107 | 2.174 GHz |
+  | 100,000 objects, 6 draws, shadow map, 1024 MiB fill | 238 W | 35-41 | 2.159 GHz |
+  | 2,000 objects, 8 draws, ray query | **257.1 W** | 37-60 | 2.113 GHz |
+  | 8,000 objects, 2 draws, ray query, 2048 MiB fill, 2048 MiB/s churn | 229.5-232.4 W | 15-23 | **2.230 GHz** |
+
+  The whole session: **106.8 min**, 6,407 samples, **5,220 samples above 200 W**
+  (~87 min), peak **257.1 W**, CPU max **72 C**, GPU clock 2.000-2.230 GHz,
+  **0 faults**, 0 crash records. Allocation churn ran **414 rounds** of
+  2048 MiB allocate + write + free with **0 failures** (~828 GiB through the GPU
+  allocator) while the console held ~230 W. (`captures/stress-sample`)
+- **Every captured fault address is different.** Seven captures, two titles, one
+  fault class, seven addresses: `0x0189c000`, `0x0ce9a88000`, `0x436900004000`,
+  `0x09b8da0000`, `0x133efe0000`, `0x11bc10a000`, plus the earlier
+  `0x20810000`, `0x1a88000`, `0x43c900004000`, `0x148f47a000`, `0x14a2488000`
+  and `0x11a2650000` in section 5. A title bug faults at a repeatable address.
+
+### Indicated
+
+- **Total load, GPU clock, temperature and raw bandwidth are excluded as
+  sufficient causes.** This console sustained 230-257 W at 2.11-2.23 GHz, 72 C,
+  with a gigabyte of compute fill per frame and two gigabytes per second of
+  allocation churn, for 87 minutes above 200 W, without producing
+  `0xa0d0c005`. Its failing titles do so at lower power.
+- **The remaining difference is a title's own memory manager.** A shipped title
+  allocates through its engine, continuously, with its own sizes and lifetimes,
+  inside its own VM. Our churn is one process asking a Vulkan allocator for two
+  buffers a second - far coarser, and it did not fault.
+
+### Unreachable by this method
+
+- **A single device-local allocation above 2048 MiB.** The sample asks for 8192
+  MiB and is clamped to 2048 MiB on this console; the Vulkan heap reports
+  `budget=8192 usage=12440 MiB`, which is whole-device usage and not this
+  title's own. Linux with `amdgpu` is the only route to the whole 16 GiB.
+- **A title's own allocator.** No payload or sample can call the paths a game's
+  engine calls while it streams.
+- **VRAM health at the hardware level.** There is no VRAM counter in the console
+  telemetry at all (`PrefBar` shows 0 because nothing publishes it), and no
+  bad-page or ECC report.
+
+---
+
 ## What this document does not claim
 
 - It does not claim the console's RAM or VRAM is healthy. It claims the tested
@@ -529,7 +625,8 @@ the remaining memory and address-translation hypotheses in
   GPU compute path. Every result is bounded by the coverage figure next to it;
   a clean 12.5 % or 0.2 % window does not exonerate the rest of the package.
 - It does not claim the crashes are explained. The crash records point at
-  address translation; the payloads have not reproduced that fault.
+  address translation; neither the payloads nor a 106.8-minute stress session
+  above 200 W reproduced that fault (section 10).
 - It does not override the chronological record or the run book. Where an older
   status table disagrees with a later issue transcript, the transcript cited
   here is the newer evidence.
