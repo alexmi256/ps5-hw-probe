@@ -2,78 +2,76 @@
 #define PS5_PROBE_VRAM_PATTERN_VRAM_H
 
 /*
- * The host-testable core of vram-pattern: marker-offset selection and the
- * verification that classifies every bad 8-byte slot as either a marker the
- * GPU failed to write or a stray write landing outside a marker.
+ * The host-testable core of vram-pattern: the 32-bit pattern the compute
+ * shader writes, the CPU fill that must be overwritten before a dispatch is
+ * believable, and the verifier that reports bad offsets and a stray-write
+ * histogram.
  *
  * Deliberately free of any console header so tests/host can compile it with the
- * host compiler; it uses only common/patterns.h (also platform-free). A
- * classification that passes on the host and disagrees on the console is a
- * memory fault, not a bookkeeping bug.
+ * host compiler; it uses only the C library. A verifier that passes on the
+ * host and disagrees on the console is a memory fault, not a bookkeeping bug.
  */
 
 #include <stddef.h>
 #include <stdint.h>
 
-#include "../../../common/patterns.h"
+/* One compute group of 64 threads writes one word each (wave64, 1 dword per
+ * thread — the shader in src/compute_fill.s). */
+#define VRAM_WORDS_PER_GROUP 64u
 
-/* Buckets for the per-region stray-write histogram. */
+/* Buckets for the per-region mismatch histogram. */
 #define VRAM_HISTOGRAM_BUCKETS 16u
 
 /* Cap on detail records the payload prints, whatever the real bad count is. */
 #define VRAM_MAX_BAD 8u
 
-/* One distinct 8-byte slot the GPU is told to write. */
 typedef struct {
-    size_t offset; /* byte offset within the allocation */
-} vram_marker;
-
-typedef struct {
-    size_t offset;   /* byte offset of the bad slot */
-    uint64_t expected;
-    uint64_t got;
-    int is_marker;   /* 1 = marker slot, 0 = stray (non-marker) slot */
+    size_t offset;   /* byte offset of the bad 32-bit word */
+    uint32_t expected;
+    uint32_t got;
 } vram_bad_slot;
 
 typedef struct {
-    size_t markers_checked;              /* marker slots actually visited */
-    size_t markers_ok;                   /* marker slots holding the sentinel */
-    size_t markers_bad;                  /* marker slots holding anything else */
-    size_t stray_writes;                 /* non-marker slots holding the wrong value */
-    size_t total_bad;                    /* markers_bad + stray_writes */
-    size_t histogram[VRAM_HISTOGRAM_BUCKETS]; /* stray writes per region */
-    vram_bad_slot bad[VRAM_MAX_BAD];     /* first VRAM_MAX_BAD bad slots */
+    size_t checked;                      /* words actually compared */
+    size_t mismatches;                   /* words that did not match */
+    size_t histogram[VRAM_HISTOGRAM_BUCKETS]; /* mismatches per region */
+    vram_bad_slot bad[VRAM_MAX_BAD];     /* first VRAM_MAX_BAD bad words */
     size_t bad_count;                    /* how many of `bad` are filled */
 } vram_verify_result;
 
 /*
- * The 64-bit sentinel the GPU must write into marker `index`. Deterministic
- * function of the seed and the index so a run replays from its own log.
+ * Fold the configured 64-bit seed into the 32-bit seed handed to the shader.
+ * Deterministic, so a run replays from its own log.
  */
-uint64_t vram_sentinel(uint64_t seed, uint32_t index);
+uint32_t vram_fill_seed(uint64_t seed);
+
+/* The value the GPU must write into word `index` (wraps modulo 2^32). */
+uint32_t vram_fill_word(uint32_t seed, size_t index);
 
 /*
- * Choose `count` distinct, evenly-spread, 8-byte-aligned slot offsets within
- * `[0, size)` and store them (ascending) in `markers` (caller provides `count`
- * entries). Marker i sits near the start of the i-th of `count` equal
- * sub-ranges, so the whole allocation is sampled and two markers are never
- * adjacent.
- *
- * Returns 0 on success, -1 if `size` is not a multiple of 8, or `count` is 0,
- * or the region cannot hold `count` distinct slots (`size < 8*count`).
+ * The value the CPU writes before a dispatch: the complement of the expected
+ * word, so an untouched word is always a mismatch and cannot be mistaken for
+ * a correct GPU write.
  */
-int vram_select_markers(size_t size, size_t count, vram_marker *markers);
+uint32_t vram_prefill_word(uint32_t seed, size_t index);
+
+/* Fill `bytes` of `base` with vram_prefill_word(). A trailing partial word is
+ * left untouched. */
+void vram_prefill(void *base, size_t bytes, uint32_t seed);
 
 /*
- * Verify every 8-byte slot of the allocation against its expected value:
- * marker slots must hold vram_sentinel(seed, i); every other slot must hold
- * pattern_word(id, base, off, seed). Fills `out` with the totals, the first
- * VRAM_MAX_BAD bad slots (marker or stray), and a stray-write histogram.
- *
- * `markers` must be sorted ascending (vram_select_markers output).
+ * Compare every 32-bit word of `base` against vram_fill_word(seed, index).
+ * Fills `out` with the totals, the first VRAM_MAX_BAD bad words, and a
+ * region-wide histogram. A trailing partial word is not compared.
  */
-void vram_verify(const void *base, size_t size, const vram_marker *markers,
-                 size_t count, pattern_id id, uint64_t seed,
-                 vram_verify_result *out);
+void vram_verify_fill(const void *base, size_t bytes, uint32_t seed,
+                      vram_verify_result *out);
+
+/*
+ * Number of 64-thread groups needed to cover `bytes` at one word per thread,
+ * rounded up. Returns 0 for an empty region. The payload dispatches exactly
+ * this many groups, so the shader's group x ID and count bound agree.
+ */
+unsigned long vram_dispatch_groups(size_t bytes);
 
 #endif /* PS5_PROBE_VRAM_PATTERN_VRAM_H */

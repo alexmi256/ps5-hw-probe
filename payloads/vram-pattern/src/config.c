@@ -72,24 +72,13 @@ static size_t clamp_size_mib(unsigned long long v)
     return (size_t)v;
 }
 
-static unsigned clamp_markers(unsigned long long v)
+static unsigned clamp_dispatches(unsigned long long v)
 {
-    if (v < VRAM_CONFIG_MARKERS_MIN) {
-        return VRAM_CONFIG_MARKERS_MIN;
+    if (v < VRAM_CONFIG_DISPATCHES_MIN) {
+        return VRAM_CONFIG_DISPATCHES_MIN;
     }
-    if (v > VRAM_CONFIG_MARKERS_MAX) {
-        return VRAM_CONFIG_MARKERS_MAX;
-    }
-    return (unsigned)v;
-}
-
-static unsigned clamp_batch(unsigned long long v)
-{
-    if (v < VRAM_CONFIG_BATCH_MIN) {
-        return VRAM_CONFIG_BATCH_MIN;
-    }
-    if (v > VRAM_CONFIG_BATCH_MAX) {
-        return VRAM_CONFIG_BATCH_MAX;
+    if (v > VRAM_CONFIG_DISPATCHES_MAX) {
+        return VRAM_CONFIG_DISPATCHES_MAX;
     }
     return (unsigned)v;
 }
@@ -127,8 +116,7 @@ static unsigned clamp_teardown_call(unsigned long long v)
 void vram_config_init(vram_config *cfg)
 {
     cfg->size_mib = VRAM_CONFIG_DEFAULT_SIZE_MIB;
-    cfg->markers = VRAM_CONFIG_DEFAULT_MARKERS;
-    cfg->batch = VRAM_CONFIG_DEFAULT_BATCH;
+    cfg->dispatches = VRAM_CONFIG_DEFAULT_DISPATCHES;
     cfg->seed = VRAM_CONFIG_DEFAULT_SEED;
     cfg->fence_timeout_ms = VRAM_CONFIG_DEFAULT_FENCE_TIMEOUT_MS;
     cfg->init_timeout_ms = VRAM_CONFIG_DEFAULT_INIT_TIMEOUT_MS;
@@ -165,18 +153,11 @@ int vram_config_parse_line(vram_config *cfg, const char *line, size_t len)
         cfg->size_mib = clamp_size_mib(v);
         return 0;
     }
-    if (key_matches(p, key_end, "markers")) {
+    if (key_matches(p, key_end, "dispatches")) {
         if (parse_unsigned(val, val_end, &v) != 0) {
             return -1;
         }
-        cfg->markers = clamp_markers(v);
-        return 0;
-    }
-    if (key_matches(p, key_end, "batch")) {
-        if (parse_unsigned(val, val_end, &v) != 0) {
-            return -1;
-        }
-        cfg->batch = clamp_batch(v);
+        cfg->dispatches = clamp_dispatches(v);
         return 0;
     }
     if (key_matches(p, key_end, "seed")) {

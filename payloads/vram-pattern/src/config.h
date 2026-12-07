@@ -13,6 +13,10 @@
  * and comments are ignored, whitespace around keys and values is tolerated, a
  * missing file means the defaults stand, and an out-of-range value is clamped
  * rather than trusted. A malformed line is dropped and counted.
+ *
+ * The default is the smallest region the compute path has evidence for: one
+ * dispatch over 1 MiB. Growing the region is an explicit experiment, not a
+ * default (issue #35; castation's gpu_memory.cpp saw 32 MiB time out).
  */
 
 #include <stddef.h>
@@ -20,11 +24,9 @@
 
 /* Clamp bounds. A value outside these is pulled back to the boundary. */
 #define VRAM_CONFIG_SIZE_MIB_MIN 1u
-#define VRAM_CONFIG_SIZE_MIB_MAX 512u
-#define VRAM_CONFIG_MARKERS_MIN 1u
-#define VRAM_CONFIG_MARKERS_MAX 16384u
-#define VRAM_CONFIG_BATCH_MIN 1u
-#define VRAM_CONFIG_BATCH_MAX 32u
+#define VRAM_CONFIG_SIZE_MIB_MAX 4u
+#define VRAM_CONFIG_DISPATCHES_MIN 1u
+#define VRAM_CONFIG_DISPATCHES_MAX 8u
 #define VRAM_CONFIG_FENCE_TIMEOUT_MS_MIN 1u
 #define VRAM_CONFIG_FENCE_TIMEOUT_MS_MAX 60000u
 #define VRAM_CONFIG_INIT_TIMEOUT_MS_MIN 1u
@@ -33,9 +35,8 @@
 #define VRAM_CONFIG_TEARDOWN_CALL_MAX 1u
 
 /* Defaults, applied when the file is absent or a key is missing. */
-#define VRAM_CONFIG_DEFAULT_SIZE_MIB 64u
-#define VRAM_CONFIG_DEFAULT_MARKERS 2048u
-#define VRAM_CONFIG_DEFAULT_BATCH 1u
+#define VRAM_CONFIG_DEFAULT_SIZE_MIB 1u
+#define VRAM_CONFIG_DEFAULT_DISPATCHES 1u
 #define VRAM_CONFIG_DEFAULT_SEED 24242ull
 #define VRAM_CONFIG_DEFAULT_FENCE_TIMEOUT_MS 5000u
 #define VRAM_CONFIG_DEFAULT_INIT_TIMEOUT_MS 5000u
@@ -43,10 +44,9 @@
 
 typedef struct {
     size_t size_mib;         /* requested allocation size, MiB */
-    unsigned markers;        /* number of 8-byte GPU write slots */
-    unsigned batch;          /* markers per sceAgcDriverSubmitDcb call */
-    uint64_t seed;           /* PRNG seed for the CPU fill and sentinels */
-    unsigned fence_timeout_ms; /* fence/marker poll deadline, ms */
+    unsigned dispatches;     /* compute dispatches, each verified */
+    uint64_t seed;           /* PRNG seed for the GPU pattern */
+    unsigned fence_timeout_ms; /* completion-marker poll deadline, ms */
     unsigned init_timeout_ms;  /* AGC init watchdog deadline, ms */
     unsigned teardown_call;  /* 1 = actually call the AGC teardown symbols */
 } vram_config;
@@ -63,8 +63,7 @@ void vram_config_init(vram_config *cfg);
  *      field is left unchanged.
  *
  * size_mib is clamped to [VRAM_CONFIG_SIZE_MIB_MIN, VRAM_CONFIG_SIZE_MIB_MAX],
- * markers to [VRAM_CONFIG_MARKERS_MIN, VRAM_CONFIG_MARKERS_MAX], batch to
- * [VRAM_CONFIG_BATCH_MIN, VRAM_CONFIG_BATCH_MAX], and
+ * dispatches to [VRAM_CONFIG_DISPATCHES_MIN, VRAM_CONFIG_DISPATCHES_MAX],
  * fence_timeout_ms to [VRAM_CONFIG_FENCE_TIMEOUT_MS_MIN,
  * VRAM_CONFIG_FENCE_TIMEOUT_MS_MAX]; init_timeout_ms is clamped to
  * [VRAM_CONFIG_INIT_TIMEOUT_MS_MIN, VRAM_CONFIG_INIT_TIMEOUT_MS_MAX];
