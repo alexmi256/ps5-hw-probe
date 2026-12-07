@@ -29,6 +29,7 @@ check: out/test_patterns out/test_probe out/test_ram_pattern out/test_ram_soak o
 	@./out/test_gpu
 	@./out/test_watchdog
 	@bash tests/host/test_tools.sh
+	@bash tests/host/test_emc_report.sh
 
 out/test_patterns: tests/host/test_patterns.c common/patterns.c common/patterns.h
 	@mkdir -p out
