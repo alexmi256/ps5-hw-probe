@@ -108,6 +108,10 @@
 #define FRAME_HEIGHT 1080u
 #define FRAME_BYTES 0x1000000u
 #define FRAME_BUFFERS 2u
+/* Fallback upper bound for the direct-memory search when the platform call
+ * reports 0 (see the frame-pool comment below). 8 GiB comfortably covers
+ * the frame buffers a payload may register. */
+#define FRAME_POOL_FALLBACK_BYTES (8LL * 1024 * 1024 * 1024)
 #define FRAME_ALIGNMENT 0x200000u
 #define FRAME_MEMORY_TYPE 3
 
@@ -565,20 +569,22 @@ int main(void)
 
     frame_bytes = (size_t)FRAME_BYTES * FRAME_BUFFERS;
     {
+        /* Do not pre-judge the pool. castation's gpu_probe_present.hpp passes
+         * sceKernelGetDirectMemorySize() straight through as the search bound and
+         * lets the allocator decide; on firmware 13.60 that call reports 0 from a
+         * payload, so treating it as "no memory" skipped every frame run
+         * (issue #45). The allocator result is the authority; a zero or negative
+         * report just means "use a generous fixed bound", which is recorded. */
         int64_t pool = sceKernelGetDirectMemorySize();
+        int64_t search_end = (pool > 0) ? pool : FRAME_POOL_FALLBACK_BYTES;
         int alloc_rc;
 
-        if (pool < 0 || (uint64_t)pool < (uint64_t)frame_bytes) {
-            probe_record("videout_frame=pool bytes=%lu available=%lld",
-                         (unsigned long)frame_bytes, (long long)pool);
-            snprintf(skip_reason, sizeof skip_reason,
-                     "videout frame pool too small");
-            goto cleanup;
-        }
         alloc_rc = sceKernelAllocateDirectMemory(
-            0, pool, frame_bytes, FRAME_ALIGNMENT, FRAME_MEMORY_TYPE,
+            0, search_end, frame_bytes, FRAME_ALIGNMENT, FRAME_MEMORY_TYPE,
             &frame_offset);
-        probe_record("videout_frame=allocate=0x%08x offset=0x%llx bytes=%lu",
+        probe_record("videout_frame=pool_reported=%lld search_end=0x%llx "
+                     "allocate=0x%08x offset=0x%llx bytes=%lu",
+                     (long long)pool, (unsigned long long)search_end,
                      (unsigned)alloc_rc, (unsigned long long)frame_offset,
                      (unsigned long)frame_bytes);
         if (alloc_rc != 0) {
