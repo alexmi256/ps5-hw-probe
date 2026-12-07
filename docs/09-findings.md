@@ -31,6 +31,7 @@ payloads and are not dated in the source.
 | Thermal | 17 die sensors peaked at 51–53 °C with a 6–7 °C spread and fan at 100 %; cold room did not change time-to-fault | n/a (whole-die sensors) | **indicated** that thermal is not the cause |
 | Crash records | `0xa0d0c005` page faults in both directions across two titles, with impossible virtual addresses | n/a (title allocations) | **indicated** that the fault is in address translation or the memory holding it |
 | 64 MiB VRAM allocation | `0x80020023`; the ladder fell back to 32 MiB | 32 MiB, 0.2 % | **unreachable by this method** beyond 32 MiB |
+| First-party max-load diagnostic | QA Inspection Max Load: mean 274.3 W, peak 284.5 W for 10.5 min, no faults; GDDR6 Inspection: mean 111.4 W | n/a (whole-console telemetry, not a memory window) | **established** for the load levels measured |
 
 Coverage is the window a result actually tested, not a verdict on the package.
 The multi-segment and multi-region payloads added in #56, and the flexible-memory
@@ -407,12 +408,20 @@ current tests bound it; they do not separate it.
 |---|---|---|
 | **Bad system RAM backing a GPU-mapped buffer** (including page tables/descriptors) | CPU fill/verify is clean over 2 GiB (12.5 %; #19); GPU compute fill/verify is clean over 32 MiB (0.2 %) for ten minutes (#38). But page tables are not cells (`01-evidence.md:128-145`). | Verify the memory that actually holds GPU page tables and descriptors, not just payload buffers. Correlate a fault VA with a physical page. Show corruption following a physical page across allocations, or a CPU pattern failure in the allocator's table pages. A title-scale allocation through a native app would also reach memory the payload cannot. |
 | **GPU address translation** (page tables, descriptors, or the memory holding them) | Faults occur in both directions, the raw word is stable per direction, one VA is 69,412 GiB, and `REMAP err:0` (`01-evidence.md:36-70`). The compute path translates 32 MiB correctly (#38). | Inject a deliberately bad descriptor or page-table entry and compare its fault with the games' fault. Dump and compare page-table entries for a fault VA. Run a GPU-side pattern over the exact buffer and VA a title used, at title scale. A known-good console would show whether the same page-table state faults. |
-| **Driver/ring defect** | 14,419 compute submissions completed in ten minutes with no fault (#38). The old packet path dropped/stalled on a second submission (#33), and the games crash independent of workload intensity (`01-evidence.md:99-108`; `06-investigation-log.md:156-171`). | Reproduce the games' submission sequence, or run a native title under instrumentation, and capture the ring/suspend state at the fault. Run the 1-hour/8-hour compute soak to see whether sustained traffic alone eventually stalls. Compare driver return codes and suspend-point state on a known-good console. |
+| **Driver/ring defect** | 14,419 compute submissions completed in ten minutes with no fault (#38), and the first-party Max Load module sustained 274.3 W mean for 10.5 min with no fault (§9). The old packet path dropped/stalled on a second submission (#33), and the games crash independent of workload intensity (`01-evidence.md:99-108`; `06-investigation-log.md:156-171`). | Reproduce the games' submission sequence, or run a native title under instrumentation, and capture the ring/suspend state at the fault. Run the 1-hour/8-hour compute soak to see whether sustained traffic alone eventually stalls. Compare driver return codes and suspend-point state on a known-good console. |
 
 One discriminator is worth stating plainly: a fault that follows a **buffer**
 across CPU and GPU access points at the cells; a fault that follows an
 **address** across buffers points at translation; a fault that appears only with
 a **title-like submission sequence** points at the driver/ring.
+
+The first-party max-load result in [§9](#9-first-party-diagnostics-qa-inspection-app)
+is evidence already in hand, not a test still to run. The console sustained
+274.3 W mean and 284.5 W peak for 10.5 minutes with no fault, while titles fail
+at 197–218 W. For the load levels measured, that excludes power delivery, VRM,
+cooling/thermal throttling and SoC arithmetic at maximum APU load as
+explanations for those crashes. It does not choose between the three rows above:
+a console can pass a compute/power load and still hand the GPU a bad address.
 
 ### Other outstanding evidence
 
@@ -465,6 +474,51 @@ When a capture exists, record here, with the capture path:
 
 Until that capture exists, the only accurate statement is: the recorder is
 ready, and it has not yet observed a real crash.
+
+---
+
+## 9. First-party diagnostics (QA Inspection app)
+
+**Grade: established** for the load levels measured.
+
+On firmware 13.60 on 2026-12-07, the console's own QA Inspection app
+(`PPSA01385`) was run while `ps5-exporter` sampled at 1 Hz. Two inspection
+modules were exercised, and only the console's telemetry was recorded (#65).
+These are our measurements, not Sony's pass/fail criteria.
+
+| module | duration | power | temperature | clocks / faults |
+|---|---|---|---|---|
+| GDDR6 Inspection | 5.2 min | 109.0–112.5 W, mean **111.4 W**, stdev 0.76 | 45 → 52 °C, plateau 50–52 °C | steady; none |
+| Max Load Inspection ("Native Power Test") | 10.5 min | 240.1–284.5 W, mean **274.3 W**, max 284.5 W, 624/629 samples > 250 W | 55 → 79 °C, settled 75–78 °C | all domains up, none dropped; no faults |
+
+For comparison, the same console fails in real titles at **197–218 W**, within
+**3.5 s to 22.7 min** (five recorded crashes, `0xa0d0c005`). Max Load therefore
+held 25–30 % more power than any failing title, for two orders of magnitude
+longer.
+
+That sustained measurement excludes, for this console and these load levels:
+
+- power delivery and PSU capacity;
+- VRM stability under sustained maximum load;
+- cooling capacity and thermal throttling;
+- SoC arithmetic stability at maximum APU load.
+
+It corroborates the independent payload results in §§1–2. It does not separate
+the remaining memory and address-translation hypotheses in
+[§7](#7-open-questions): it is a load result, not a memory result.
+
+### Caveats
+
+- These are **our measurements of the console's telemetry**, not Sony's
+  criteria. No first-party documentation is reproduced in this repository.
+- `ps5_fan_duty_ratio` read **18.5 %** at 78 °C and never moved. That is not
+  physically consistent with a stable 274 W, so treat it as a commanded value or
+  an unreliable metric rather than an actual fan speed. Do not draw a thermal
+  conclusion from it.
+- Max Load is a compute/power test, not a memory test. GDDR6 Inspection is the
+  memory module and it peaks at **112 W**, far below the regime where titles
+  fail. Passing GDDR6 Inspection therefore does **not** cover title-scale GPU
+  memory usage.
 
 ---
 
