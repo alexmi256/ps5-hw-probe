@@ -64,7 +64,7 @@ One binary per component, in the order they can actually be built:
 | `gpu-smoke` | GPU command path | one AGC submission completes and fences correctly |
 | `gpu-soak` | GPU command path | thousands of submissions without a ring timeout |
 | `vram-pattern` | GDDR6 via the GPU | GPU-written patterns read back correctly across the whole allocation |
-| `vram-soak` | GDDR6 via the GPU | sustained GPU-side traffic over the full allocation |
+| `vram-pattern` soak mode | GDDR6 via the GPU | sustained GPU-side traffic over the full allocation |
 
 On PS5 the system RAM **is** GDDR6, so `ram-*` and `vram-*` test the same silicon
 from opposite sides of the memory controller. A failure in only one of them is

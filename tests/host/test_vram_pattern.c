@@ -14,6 +14,7 @@
 #include <string.h>
 
 #include "../../payloads/vram-pattern/src/config.h"
+#include "../../payloads/vram-pattern/src/soak.h"
 #include "../../payloads/vram-pattern/src/vram.h"
 
 static int failures;
@@ -51,6 +52,30 @@ static void test_fill_seed(void)
           "fill seed not seed-sensitive");
     CHECK(vram_fill_seed(0ull) == vram_fill_seed(0ull),
           "fill seed(0) not deterministic");
+}
+
+static void test_dispatch_seed_rotation(void)
+{
+    const uint64_t seed = 24242ull;
+    const uint32_t base = vram_fill_seed(seed);
+    unsigned i;
+
+    CHECK(vram_dispatch_seed(seed, 0) == base,
+          "dispatch 0 seed 0x%08x, want base 0x%08x",
+          (unsigned)vram_dispatch_seed(seed, 0), (unsigned)base);
+    for (i = 1; i < 16; i++) {
+        CHECK(vram_dispatch_seed(seed, i) == base + i,
+              "dispatch %u seed 0x%08x, want 0x%08x", i,
+              (unsigned)vram_dispatch_seed(seed, i), (unsigned)(base + i));
+        CHECK(vram_dispatch_seed(seed, i) !=
+                  vram_dispatch_seed(seed, i - 1u),
+              "dispatch %u did not rotate the seed", i);
+    }
+    /* The rotation is 32-bit like the shader's user data. */
+    CHECK(vram_dispatch_seed(seed, UINT64_C(0xffffffff)) == base - 1u,
+          "seed did not wrap at UINT32_MAX");
+    CHECK(vram_dispatch_seed(seed, UINT64_C(0x100000000)) == base,
+          "seed did not wrap at 2^32 dispatches");
 }
 
 static void test_fill_word(void)
@@ -329,6 +354,123 @@ static void test_dispatch_groups(void)
           "4 MiB is not 16384 groups of 64 words");
 }
 
+/* ---- soak schedule ---- */
+
+static void test_tick_schedule(void)
+{
+    vram_soak_config cfg;
+    vram_soak_state state;
+    const uint64_t start = 1000000ull;
+    uint64_t elapsed = 0;
+
+    memset(&cfg, 0, sizeof cfg);
+    cfg.seconds = 3600;
+    cfg.dispatches = 1;
+    cfg.tick_s = 60;
+    cfg.verify_every = 1;
+
+    vram_soak_init(&state, &cfg, start);
+    CHECK(!vram_soak_tick_due(&state, start + 59999999ull, &elapsed),
+          "tick fired before the first interval");
+    CHECK(vram_soak_tick_due(&state, start + 60000000ull, &elapsed),
+          "tick did not fire at 60 s");
+    CHECK(elapsed == 60000000ull, "first tick elapsed %llu, want 60000000",
+          (unsigned long long)elapsed);
+    CHECK(!vram_soak_tick_due(&state, start + 60000000ull, &elapsed),
+          "tick fired twice for one interval");
+
+    /* A long verify can overrun several intervals; catch up on the scheduled
+     * times, not on the late clock reading. */
+    CHECK(vram_soak_tick_due(&state, start + 180000000ull, &elapsed),
+          "missed tick at 120 s");
+    CHECK(elapsed == 120000000ull, "second tick elapsed %llu, want 120000000",
+          (unsigned long long)elapsed);
+    CHECK(vram_soak_tick_due(&state, start + 180000000ull, &elapsed),
+          "missed tick at 180 s");
+    CHECK(elapsed == 180000000ull, "third tick elapsed %llu, want 180000000",
+          (unsigned long long)elapsed);
+    CHECK(!vram_soak_tick_due(&state, start + 180000000ull, &elapsed),
+          "tick schedule did not stop at 180 s");
+}
+
+static void test_verify_schedule(void)
+{
+    vram_soak_config cfg;
+    vram_soak_state state;
+    unsigned i;
+
+    memset(&cfg, 0, sizeof cfg);
+    cfg.seconds = 0;       /* single pass */
+    cfg.dispatches = 10;
+    cfg.tick_s = 60;
+    cfg.verify_every = 3;
+
+    vram_soak_init(&state, &cfg, 0);
+    for (i = 1; i <= 10; i++) {
+        int done;
+        int due;
+        int want;
+
+        vram_soak_note_dispatch(&state, 4096);
+        done = vram_soak_done(&state, &cfg, 0);
+        due = vram_soak_verify_due(&state, &cfg, done);
+        want = (i % 3 == 0) || (i == 10);
+        CHECK(due == want, "dispatch %u verify=%d, want %d", i, due, want);
+        if (due) {
+            vram_soak_note_verify(&state, 4096, 1);
+        }
+    }
+    CHECK(state.dispatches == 10u, "single pass ran %llu dispatches, want 10",
+          (unsigned long long)state.dispatches);
+    CHECK(state.verified_bytes == 4u * 4096u,
+          "verified %llu bytes, want 4 dispatches",
+          (unsigned long long)state.verified_bytes);
+    CHECK(state.mismatches == 4u, "mismatches %llu, want 4",
+          (unsigned long long)state.mismatches);
+}
+
+static void test_zero_seconds_is_one_pass(void)
+{
+    vram_soak_config cfg;
+    vram_soak_state state;
+
+    memset(&cfg, 0, sizeof cfg);
+    cfg.seconds = 0;
+    cfg.dispatches = 1;
+    cfg.tick_s = 60;
+    cfg.verify_every = 1;
+
+    vram_soak_init(&state, &cfg, 100);
+    CHECK(!vram_soak_done(&state, &cfg, 100),
+          "single pass was already done before its first dispatch");
+    vram_soak_note_dispatch(&state, 4u * 1024u * 1024u);
+    CHECK(vram_soak_done(&state, &cfg, 100),
+          "seconds=0 did not finish after exactly one pass");
+    CHECK(vram_soak_verify_due(&state, &cfg, 1),
+          "seconds=0 did not verify the single pass");
+    CHECK(state.dispatches == 1u, "seconds=0 ran %llu dispatches, want 1",
+          (unsigned long long)state.dispatches);
+}
+
+static void test_throughput(void)
+{
+    vram_soak_config cfg;
+    vram_soak_state state;
+
+    memset(&cfg, 0, sizeof cfg);
+    cfg.seconds = 3600;
+    cfg.dispatches = 1;
+    cfg.tick_s = 60;
+    cfg.verify_every = 1;
+
+    vram_soak_init(&state, &cfg, 0);
+    CHECK(vram_soak_throughput_mib_s(&state, 500000ull) == 0ul,
+          "throughput below one second is not zero");
+    vram_soak_note_dispatch(&state, 100ull * 1024ull * 1024ull);
+    CHECK(vram_soak_throughput_mib_s(&state, 10000000ull) == 10ul,
+          "throughput over 10 s is not 10 MiB/s");
+}
+
 /* ---- config parser ---- */
 
 static void test_config_defaults(void)
@@ -337,8 +479,16 @@ static void test_config_defaults(void)
 
     vram_config_init(&cfg);
     CHECK(cfg.size_mib == 1u, "default size_mib %zu, want 1", cfg.size_mib);
+    CHECK(cfg.requested_size_mib == 1u,
+          "default requested_size_mib %llu, want 1",
+          (unsigned long long)cfg.requested_size_mib);
     CHECK(cfg.dispatches == 1u, "default dispatches %u, want 1",
           cfg.dispatches);
+    CHECK(cfg.seconds == 0u, "default seconds %u, want 0 (single pass)",
+          cfg.seconds);
+    CHECK(cfg.tick_s == 60u, "default tick_s %u, want 60", cfg.tick_s);
+    CHECK(cfg.verify_every == 1u, "default verify_every %u, want 1",
+          cfg.verify_every);
     CHECK(cfg.seed == 24242ull, "default seed %llu, want 24242",
           (unsigned long long)cfg.seed);
     CHECK(cfg.fence_timeout_ms == 5000u,
@@ -354,11 +504,21 @@ static void test_config_parse(void)
     vram_config cfg;
 
     vram_config_init(&cfg);
-    CHECK(vram_config_parse_line(&cfg, "size_mib=4", strlen("size_mib=4")) == 0,
-          "size_mib=4 rejected");
+    CHECK(vram_config_parse_line(&cfg, "size_mib=16", strlen("size_mib=16")) ==
+              0,
+          "size_mib=16 rejected");
     CHECK(vram_config_parse_line(&cfg, "dispatches=8",
                                  strlen("dispatches=8")) == 0,
           "dispatches=8 rejected");
+    CHECK(vram_config_parse_line(&cfg, "seconds=3600",
+                                 strlen("seconds=3600")) == 0,
+          "seconds=3600 rejected");
+    CHECK(vram_config_parse_line(&cfg, "tick_s=300",
+                                 strlen("tick_s=300")) == 0,
+          "tick_s=300 rejected");
+    CHECK(vram_config_parse_line(&cfg, "verify_every=16",
+                                 strlen("verify_every=16")) == 0,
+          "verify_every=16 rejected");
     CHECK(vram_config_parse_line(&cfg, "seed=999", strlen("seed=999")) == 0,
           "seed=999 rejected");
     CHECK(vram_config_parse_line(&cfg, "fence_timeout_ms=2000",
@@ -371,8 +531,15 @@ static void test_config_parse(void)
                                  strlen("teardown_call=1")) == 0,
           "teardown_call=1 rejected");
 
-    CHECK(cfg.size_mib == 4u, "size_mib %zu, want 4", cfg.size_mib);
+    CHECK(cfg.size_mib == 16u, "size_mib %zu, want 16", cfg.size_mib);
+    CHECK(cfg.requested_size_mib == 16u,
+          "requested_size_mib %llu, want 16",
+          (unsigned long long)cfg.requested_size_mib);
     CHECK(cfg.dispatches == 8u, "dispatches %u, want 8", cfg.dispatches);
+    CHECK(cfg.seconds == 3600u, "seconds %u, want 3600", cfg.seconds);
+    CHECK(cfg.tick_s == 300u, "tick_s %u, want 300", cfg.tick_s);
+    CHECK(cfg.verify_every == 16u, "verify_every %u, want 16",
+          cfg.verify_every);
     CHECK(cfg.seed == 999ull, "seed %llu, want 999",
           (unsigned long long)cfg.seed);
     CHECK(cfg.fence_timeout_ms == 2000u, "fence_timeout_ms %u, want 2000",
@@ -390,7 +557,25 @@ static void test_config_clamp_and_reject(void)
     vram_config_init(&cfg);
     CHECK(vram_config_parse_line(&cfg, "size_mib=0", strlen("size_mib=0")) == 0,
           "size_mib=0 rejected");
-    CHECK(cfg.size_mib == VRAM_CONFIG_SIZE_MIB_MIN, "size_mib=0 not clamped to min");
+    CHECK(cfg.size_mib == VRAM_CONFIG_SIZE_MIB_MIN,
+          "size_mib=0 not clamped to min");
+    CHECK(cfg.requested_size_mib == 0u, "size_mib=0 lost the request");
+
+    vram_config_init(&cfg);
+    CHECK(vram_config_parse_line(&cfg, "size_mib=64",
+                                 strlen("size_mib=64")) == 0,
+          "size_mib=64 rejected");
+    CHECK(cfg.size_mib == 64u && cfg.requested_size_mib == 64u,
+          "size_mib=64 was not kept as requested/effective 64");
+
+    vram_config_init(&cfg);
+    CHECK(vram_config_parse_line(&cfg, "size_mib=48",
+                                 strlen("size_mib=48")) == 0,
+          "size_mib=48 rejected");
+    CHECK(cfg.size_mib == 48u && cfg.requested_size_mib == 48u,
+          "size_mib=48 was not kept as requested/effective 48");
+    CHECK(cfg.requested_size_mib > VRAM_CONFIG_CASTATION_TIMEOUT_MIB,
+          "a 48 MiB request is not above the 32 MiB timeout threshold");
 
     vram_config_init(&cfg);
     CHECK(vram_config_parse_line(&cfg, "size_mib=999999",
@@ -398,6 +583,10 @@ static void test_config_clamp_and_reject(void)
           "size_mib huge rejected");
     CHECK(cfg.size_mib == VRAM_CONFIG_SIZE_MIB_MAX,
           "size_mib huge not clamped to max");
+    CHECK(cfg.requested_size_mib == 999999u,
+          "size_mib huge lost the requested value");
+    CHECK(cfg.requested_size_mib > VRAM_CONFIG_CASTATION_TIMEOUT_MIB,
+          "a huge request is not above the 32 MiB timeout threshold");
 
     vram_config_init(&cfg);
     CHECK(vram_config_parse_line(&cfg, "dispatches=0",
@@ -412,6 +601,46 @@ static void test_config_clamp_and_reject(void)
           "dispatches huge rejected");
     CHECK(cfg.dispatches == VRAM_CONFIG_DISPATCHES_MAX,
           "dispatches huge not clamped to max");
+
+    vram_config_init(&cfg);
+    CHECK(vram_config_parse_line(&cfg, "seconds=0",
+                                 strlen("seconds=0")) == 0,
+          "seconds=0 rejected");
+    CHECK(cfg.seconds == 0u, "seconds=0 did not stay at 0 (single pass)");
+
+    vram_config_init(&cfg);
+    CHECK(vram_config_parse_line(&cfg, "seconds=999999",
+                                 strlen("seconds=999999")) == 0,
+          "seconds huge rejected");
+    CHECK(cfg.seconds == VRAM_CONFIG_SECONDS_MAX,
+          "seconds huge not clamped to max");
+
+    vram_config_init(&cfg);
+    CHECK(vram_config_parse_line(&cfg, "tick_s=0", strlen("tick_s=0")) == 0,
+          "tick_s=0 rejected");
+    CHECK(cfg.tick_s == VRAM_CONFIG_TICK_S_MIN,
+          "tick_s=0 not clamped to min");
+
+    vram_config_init(&cfg);
+    CHECK(vram_config_parse_line(&cfg, "tick_s=999999",
+                                 strlen("tick_s=999999")) == 0,
+          "tick_s huge rejected");
+    CHECK(cfg.tick_s == VRAM_CONFIG_TICK_S_MAX,
+          "tick_s huge not clamped to max");
+
+    vram_config_init(&cfg);
+    CHECK(vram_config_parse_line(&cfg, "verify_every=0",
+                                 strlen("verify_every=0")) == 0,
+          "verify_every=0 rejected");
+    CHECK(cfg.verify_every == VRAM_CONFIG_VERIFY_EVERY_MIN,
+          "verify_every=0 not clamped to min");
+
+    vram_config_init(&cfg);
+    CHECK(vram_config_parse_line(&cfg, "verify_every=999999",
+                                 strlen("verify_every=999999")) == 0,
+          "verify_every huge rejected");
+    CHECK(cfg.verify_every == VRAM_CONFIG_VERIFY_EVERY_MAX,
+          "verify_every huge not clamped to max");
 
     vram_config_init(&cfg);
     CHECK(vram_config_parse_line(&cfg, "init_timeout_ms=0",
@@ -446,6 +675,9 @@ static void test_config_clamp_and_reject(void)
                                  strlen("size_mib=abc")) == -1,
           "garbage size_mib not rejected");
     CHECK(cfg.size_mib == 1u, "garbage changed size_mib to %zu", cfg.size_mib);
+    CHECK(cfg.requested_size_mib == 1u,
+          "garbage changed requested_size_mib to %llu",
+          (unsigned long long)cfg.requested_size_mib);
 
     vram_config_init(&cfg);
     CHECK(vram_config_parse_line(&cfg, "dispatches=banana",
@@ -455,6 +687,25 @@ static void test_config_clamp_and_reject(void)
           cfg.dispatches);
 
     vram_config_init(&cfg);
+    CHECK(vram_config_parse_line(&cfg, "seconds=soon",
+                                 strlen("seconds=soon")) == -1,
+          "garbage seconds not rejected");
+    CHECK(cfg.seconds == 0u, "garbage changed seconds to %u", cfg.seconds);
+
+    vram_config_init(&cfg);
+    CHECK(vram_config_parse_line(&cfg, "tick_s=later",
+                                 strlen("tick_s=later")) == -1,
+          "garbage tick_s not rejected");
+    CHECK(cfg.tick_s == 60u, "garbage changed tick_s to %u", cfg.tick_s);
+
+    vram_config_init(&cfg);
+    CHECK(vram_config_parse_line(&cfg, "verify_every=often",
+                                 strlen("verify_every=often")) == -1,
+          "garbage verify_every not rejected");
+    CHECK(cfg.verify_every == 1u, "garbage changed verify_every to %u",
+          cfg.verify_every);
+
+    vram_config_init(&cfg);
     CHECK(vram_config_parse_line(&cfg, "seed=12x3", strlen("seed=12x3")) == -1,
           "garbage seed not rejected");
 }
@@ -462,6 +713,7 @@ static void test_config_clamp_and_reject(void)
 int main(void)
 {
     test_fill_seed();
+    test_dispatch_seed_rotation();
     test_fill_word();
     test_prefill_is_complement();
     test_verify_clean();
@@ -472,6 +724,10 @@ int main(void)
     test_verify_histogram();
     test_verify_trailing_partial_word();
     test_dispatch_groups();
+    test_tick_schedule();
+    test_verify_schedule();
+    test_zero_seconds_is_one_pass();
+    test_throughput();
     test_config_defaults();
     test_config_parse();
     test_config_clamp_and_reject();

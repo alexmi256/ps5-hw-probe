@@ -1,10 +1,35 @@
-# ram-soak profiles
+# Soak profiles
 
-Ready-to-run configuration for `payloads/ram-soak`. Each file is uploaded to the
-console as `/data/ps5-hw-probe/ram-soak.conf` (or run end-to-end with
-`tools/burn-in.sh`) and drives one long, bounded memory soak.
+Ready-to-run configuration for the two sustained memory tests. Each file is
+uploaded to the console under `/data/ps5-hw-probe/` and drives one long, bounded
+soak. The `ram-*` profiles use `tools/burn-in.sh`; the `vram-*` profiles use
+`tools/vram-burn-in.sh`.
 
-## The two profiles
+## vram-soak profiles (GPU side)
+
+Uploaded as `/data/ps5-hw-probe/vram-pattern.conf`. `payloads/vram-pattern`
+dispatches a compute shader over the region continuously, rotating the pattern
+seed with the dispatch index, and verifies the whole region every
+`verify_every` dispatches (and always after the last one).
+
+| profile | duration | size | verify_every | tick |
+|---|---|---|---|---|
+| `vram-soak-1h.conf` | 1 hour (3600 s) | 4 MiB | every dispatch | 60 s |
+| `vram-soak-8h.conf` | 8 hours (28800 s) | 4 MiB | every dispatch | 300 s |
+
+A `seconds=0` config is the single-pass mode: it runs `dispatches` submissions
+(default 1) and then stops. `size_mib` is clamped to 1..64. A request above
+32 MiB is allowed for measuring the threshold, but is flagged in the log because
+castation's `gpu_memory.cpp` found 32 MB timed out on every submission; a
+failure there is expected and is reported as such, not clamped away.
+
+The GPU stack is one-shot per boot. Run one VRAM profile, read the verdict, then
+reboot before the next GPU payload. A fence timeout deliberately leaves the busy
+marker, so the next run refuses until the console is power-cycled.
+
+## ram-soak profiles (CPU side)
+
+Uploaded as `/data/ps5-hw-probe/ram-soak.conf`.
 
 | profile | duration | size | mode | tick |
 |---|---|---|---|---|
@@ -65,12 +90,20 @@ thrashing memory), not a failure — the verdict is decided by mismatches alone.
 ## Usage
 
 ```bash
-# upload the config and run the payload, capturing the log
+# CPU-side: upload the config, run the payload and capture the log
 tools/burn-in.sh configs/ram-soak-8h.conf --host 192.168.8.170
 
 # or run a shorter variant without editing the file
 tools/burn-in.sh configs/ram-soak-1h.conf --seconds 1800
+
+# GPU-side: same shape, different payload and log
+tools/vram-burn-in.sh configs/vram-soak-1h.conf --host 192.168.8.170
+
+# a ten-minute smoke run of the 4 MiB profile
+tools/vram-burn-in.sh configs/vram-soak-1h.conf --seconds 600 --poll 30
 ```
 
 `--size-mib` and `--seconds` override the profile for one run; `--poll` changes
-how often `burn-in.sh` re-reads the remote log (default 60 s).
+how often the runner re-reads the remote log (default 60 s). `vram-burn-in.sh`
+also accepts `--firmware V` so the transcript header names the console firmware
+even when `PS5_FIRMWARE` is not exported.

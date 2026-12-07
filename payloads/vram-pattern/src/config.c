@@ -83,6 +83,37 @@ static unsigned clamp_dispatches(unsigned long long v)
     return (unsigned)v;
 }
 
+static unsigned clamp_seconds(unsigned long long v)
+{
+    /* parse_unsigned() has already rejected a sign, so 0 is the floor. */
+    if (v > VRAM_CONFIG_SECONDS_MAX) {
+        return VRAM_CONFIG_SECONDS_MAX;
+    }
+    return (unsigned)v;
+}
+
+static unsigned clamp_tick_s(unsigned long long v)
+{
+    if (v < VRAM_CONFIG_TICK_S_MIN) {
+        return VRAM_CONFIG_TICK_S_MIN;
+    }
+    if (v > VRAM_CONFIG_TICK_S_MAX) {
+        return VRAM_CONFIG_TICK_S_MAX;
+    }
+    return (unsigned)v;
+}
+
+static unsigned clamp_verify_every(unsigned long long v)
+{
+    if (v < VRAM_CONFIG_VERIFY_EVERY_MIN) {
+        return VRAM_CONFIG_VERIFY_EVERY_MIN;
+    }
+    if (v > VRAM_CONFIG_VERIFY_EVERY_MAX) {
+        return VRAM_CONFIG_VERIFY_EVERY_MAX;
+    }
+    return (unsigned)v;
+}
+
 static unsigned clamp_fence_timeout_ms(unsigned long long v)
 {
     if (v < VRAM_CONFIG_FENCE_TIMEOUT_MS_MIN) {
@@ -115,8 +146,12 @@ static unsigned clamp_teardown_call(unsigned long long v)
 
 void vram_config_init(vram_config *cfg)
 {
+    cfg->requested_size_mib = VRAM_CONFIG_DEFAULT_SIZE_MIB;
     cfg->size_mib = VRAM_CONFIG_DEFAULT_SIZE_MIB;
     cfg->dispatches = VRAM_CONFIG_DEFAULT_DISPATCHES;
+    cfg->seconds = VRAM_CONFIG_DEFAULT_SECONDS;
+    cfg->tick_s = VRAM_CONFIG_DEFAULT_TICK_S;
+    cfg->verify_every = VRAM_CONFIG_DEFAULT_VERIFY_EVERY;
     cfg->seed = VRAM_CONFIG_DEFAULT_SEED;
     cfg->fence_timeout_ms = VRAM_CONFIG_DEFAULT_FENCE_TIMEOUT_MS;
     cfg->init_timeout_ms = VRAM_CONFIG_DEFAULT_INIT_TIMEOUT_MS;
@@ -150,6 +185,7 @@ int vram_config_parse_line(vram_config *cfg, const char *line, size_t len)
         if (parse_unsigned(val, val_end, &v) != 0) {
             return -1;
         }
+        cfg->requested_size_mib = (uint64_t)v;
         cfg->size_mib = clamp_size_mib(v);
         return 0;
     }
@@ -158,6 +194,27 @@ int vram_config_parse_line(vram_config *cfg, const char *line, size_t len)
             return -1;
         }
         cfg->dispatches = clamp_dispatches(v);
+        return 0;
+    }
+    if (key_matches(p, key_end, "seconds")) {
+        if (parse_unsigned(val, val_end, &v) != 0) {
+            return -1;
+        }
+        cfg->seconds = clamp_seconds(v);
+        return 0;
+    }
+    if (key_matches(p, key_end, "tick_s")) {
+        if (parse_unsigned(val, val_end, &v) != 0) {
+            return -1;
+        }
+        cfg->tick_s = clamp_tick_s(v);
+        return 0;
+    }
+    if (key_matches(p, key_end, "verify_every")) {
+        if (parse_unsigned(val, val_end, &v) != 0) {
+            return -1;
+        }
+        cfg->verify_every = clamp_verify_every(v);
         return 0;
     }
     if (key_matches(p, key_end, "seed")) {

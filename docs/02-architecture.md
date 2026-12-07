@@ -140,26 +140,41 @@ submission never executed. A compute shader dispatched from a payload is proven
 on this console — castation's `gpu-triangle.elf` verified 65 536 pixels
 (`GPU_TEXTURED_TRIANGLE_CONFIRMED`) — so `vram-pattern` is built on it.
 
-- **One dispatch per round.** `submit` → `suspend` → bounded fence → CPU verify
-  of the whole region; never more than one submission in flight. `dispatches`
-  (default 1, clamp 1..8) repeats the round, and the CPU prefill is rewritten
-  before each round so a round that does nothing cannot be masked by the one
-  before it.
-- **Small by default.** `size_mib` defaults to 1 and is clamped to 1..4. The
-  constant is evidence, not caution for its own sake: castation's
-  `gpu_memory.cpp` found 1 MiB worked while 32 MiB made every submission time
-  out with the dispatch held identical.
+- **One submission in flight.** `submit` → `suspend` → bounded fence, then a
+  CPU verify when one is due; never more than one submission in flight. With
+  `seconds=0` (the default) the run is one pass of `dispatches` submissions
+  (default 1, clamp 1..8). With `seconds>0` it keeps dispatching for that many
+  seconds, verifying the whole region every `verify_every` dispatches (default
+  1, clamp 1..1024) and always after the last one. The CPU prefill is rewritten
+  before every dispatch so a dispatch that does nothing cannot be masked by the
+  one before it.
+- **Size is measurable, not silently assumed safe.** `size_mib` defaults to 1
+  and is clamped to 1..64. The log keeps `requested_size_mib` separately from
+  the effective value; a request above 32 MiB also writes a warning record
+  naming castation's `gpu_memory.cpp`, which found 32 MiB timed out on every
+  submission with the dispatch held identical. A failure there is expected and
+  is reported as such, rather than clamped down to a size that hides it.
+- **Seed rotation.** The 32-bit seed handed to the shader is the folded base
+  seed plus the 0-based dispatch index. A soak therefore writes a different
+  pattern every submission, so a stale value left behind by an earlier dispatch
+  cannot match the expected pattern of a later one.
 - **One word per thread, 64 threads per group.** The shader reads a 16-byte
   parameter block (base address, 32-bit pattern seed, word count) and writes
   `seed + index` into each word. Word `i` naming its own index is what makes a
   permuted write visible; a constant fill verifies clean under an address
   permutation. `groups` is `ceil(words / 64)` — 4096 groups for 1 MiB.
-- **Record shape.** Each round writes
+- **Record shape.** Each dispatch writes
   `dispatch=<n> groups=<n> size_mib=<n> submit=<rc> suspend=<rc>
-  fence_us=<n> mismatches=<n>`, then the first eight bad byte offsets with
-  `expected=`/`got=` and a 16-bucket mismatch histogram over the region. The
-  CPU prefill is the complement of the expected pattern, so every untouched
-  word is a mismatch rather than a coincidence.
+  fence_us=<n> verified=<0|1> mismatches=<n>`. A verified dispatch is followed
+  by the first eight bad byte offsets with `expected=`/`got=` and a 16-bucket
+  mismatch histogram over the region. The CPU prefill is the complement of the
+  expected pattern, so every untouched word is a mismatch rather than a
+  coincidence.
+- **Soak records.** A run writes `tick elapsed_s=<n> dispatches=<n> bytes=<n>
+  mismatches=<n>` every `tick_s` (default 60), then a final
+  `soak=size_mib=<n> dispatches=<n> bytes=<n> verified_bytes=<n> seconds=<n>
+  throughput_mib_s=<n> mismatches=<n>` before the verdict. A hang therefore
+  leaves a readable tail, and a completed run carries the measured throughput.
 - **Shader build.** `payloads/vram-pattern/src/compute_fill.s` is gfx1030
   assembly adapted from `BrinooTk/castation tooling/probes/compute_fill.s`
   (GPL-3.0; see `NOTICE.md`). The payload Makefile assembles it with
