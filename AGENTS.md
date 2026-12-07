@@ -1,7 +1,9 @@
 # AGENTS.md
 
 Instructions for any coding agent working in this repository. Read
-`docs/00-brief.md` and `docs/03-conventions.md` before your first change.
+`docs/09-findings.md` first for what has already been established and ruled
+out, then `docs/00-brief.md` and `docs/03-conventions.md` before your first
+change.
 
 ## What this repository is
 

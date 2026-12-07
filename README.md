@@ -12,6 +12,12 @@ It contains **no jailbreak, no exploit, no key material, and no game data**.
 Payload delivery is out of scope: you bring an already-jailbroken console and an
 ELF loader (`elfldr` on port 9021 is the expected one).
 
+**Read [`docs/09-findings.md`](docs/09-findings.md) first:** it is the stable,
+evidence-linked summary of what the payloads have established, what they have
+ruled out, and what a payload cannot reach, while
+[`docs/06-investigation-log.md`](docs/06-investigation-log.md) remains the
+chronological record.
+
 ## Why this exists
 
 A refurbished PS5 crashes within seconds-to-minutes of starting any game. The
@@ -44,6 +50,7 @@ payloads exist. Full reasoning and the raw fault evidence: `docs/01-evidence.md`
 
 | file | question it answers |
 |---|---|
+| [`docs/09-findings.md`](docs/09-findings.md) | what has been established or ruled out, and what the payload method cannot reach |
 | [`docs/00-brief.md`](docs/00-brief.md) | what must this do, what is refused, what is still unknown |
 | [`docs/01-evidence.md`](docs/01-evidence.md) | the measurements that scoped the tests |
 | [`docs/02-architecture.md`](docs/02-architecture.md) | payload vs native app, repo layout, why one component per binary |
