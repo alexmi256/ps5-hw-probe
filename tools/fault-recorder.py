@@ -73,7 +73,7 @@ _KEY_LABELS = ("sensor", "clock", "domain", "name", "cpu", "core", "id",
 # Label patterns for the crash block. A value without a label is not a fault
 # VA; the exception code is never allowed to be mistaken for a VA.
 _VA_PATTERNS = (
-    re.compile(r"(?i)\b(?:fault[\s_-]*)?va\b\s*(?:=|:)?\s*(0x[0-9a-f]+)"),
+    re.compile(r"(?i)\b(?:fault[\s_-]*)?va\)?\s*(?:=|:)?\s*(0x[0-9a-f]+)"),
     re.compile(r"(?i)\bvaddr\b\s*(?:=|:)?\s*(0x[0-9a-f]+)"),
     re.compile(r"(?i)\bvirtual[\s_-]*address\b\s*(?:=|:)?\s*"
                r"(0x[0-9a-f]+)"),
@@ -1394,6 +1394,9 @@ class Recorder:
 
         self.append(sample)
         last_game = sample_game(sample)
+        runs = []
+        run_start = None
+        run_powers = []
         if not args.no_klog:
             self.klog_thread = KlogStream(
                 args.host, args.klog_port, klog_path, self.stop_event,
@@ -1440,24 +1443,57 @@ class Recorder:
                     first_failure = None
                     game = sample_game(sample)
                     if game is not None:
+                        if game == 1 and run_start is None:
+                            run_start = epoch
+                            run_powers = []
+                        if game == 1:
+                            power_now = sample_power(sample)
+                            if power_now is not None:
+                                run_powers.append(power_now)
                         if (last_game == 1 and game == 0 and fault is None):
-                            fault = {
-                                "kind": "game_running_stop",
-                                "at": epoch,
-                                "ts": iso_utc(epoch),
-                                "code": "game_running_1_to_0",
-                                "detail": "ps5_game_running 1 -> 0",
+                            # A title closing is not a fault unless klog carried a
+                            # crash record: that path sets fault above and ends the
+                            # capture on its own (#68).
+                            run = {
+                                "start": iso_utc(run_start) if run_start else None,
+                                "end": iso_utc(epoch),
+                                "seconds": round(epoch - run_start, 1) if run_start else None,
+                                "samples": len(run_powers),
+                                "power_min": round(min(run_powers), 1) if run_powers else None,
+                                "power_mean": round(sum(run_powers) / len(run_powers), 1) if run_powers else None,
+                                "power_max": round(max(run_powers), 1) if run_powers else None,
                             }
+                            runs.append(run)
+                            run_start = None
+                            run_powers = []
                             self.append({
                                 "ts": iso_utc(epoch),
                                 "epoch": epoch,
-                                "event": "fault",
-                                "fault_kind": "game_running_stop",
-                                "code": "game_running_1_to_0",
-                                "detail": "ps5_game_running 1 -> 0",
+                                "event": "title_exit",
+                                "detail": "ps5_game_running 1 -> 0, no crash record in klog",
+                                "run": run,
                             })
-                            post_fault_until = min(
-                                end_epoch, epoch + args.post_fault)
+                            print(f"fault-recorder: title exited after {run['seconds']}s "
+                                  f"(power mean {run['power_mean']} W); still recording",
+                                  file=sys.stderr, flush=True)
+                            if args.exit_on_title_exit:
+                                fault = {
+                                    "kind": "game_running_stop",
+                                    "at": epoch,
+                                    "ts": iso_utc(epoch),
+                                    "code": "game_running_1_to_0",
+                                    "detail": "ps5_game_running 1 -> 0",
+                                }
+                                self.append({
+                                    "ts": iso_utc(epoch),
+                                    "epoch": epoch,
+                                    "event": "fault",
+                                    "fault_kind": "game_running_stop",
+                                    "code": "game_running_1_to_0",
+                                    "detail": "ps5_game_running 1 -> 0",
+                                })
+                                post_fault_until = min(
+                                    end_epoch, epoch + args.post_fault)
                         last_game = game
                 except (urlerror.URLError, OSError, ValueError) as exc:
                     now = time.time()
@@ -1633,6 +1669,10 @@ def build_parser():
     parser.add_argument("--post-fault", type=float, default=2.0,
                         help="seconds to keep recording after a fault "
                              "(default 2)")
+    parser.add_argument("--exit-on-title-exit", action="store_true",
+                        help="stop at the first title exit (pre-#68); "
+                             "by default a clean exit is recorded and "
+                             "recording continues")
     parser.add_argument("--unreachable-grace", type=float, default=5.0,
                         help="consecutive exporter failures before "
                              "console_unreachable (default 5)")
