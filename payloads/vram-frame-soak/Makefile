@@ -40,10 +40,10 @@ BURN_SHADER_OBJ := build/burn.o
 BURN_SHADER_BIN := build/burn.bin
 SRC := src/main.c src/config.c src/frame.c ../vram-pattern/src/vram.c \
        ../../common/probe.c ../../common/patterns.c ../../common/gpu.c \
-       ../../common/gpu-lifecycle.c
+       ../../common/gpu-lifecycle.c ../../common/coverage.c
 HDR := src/config.h src/frame.h ../vram-pattern/src/vram.h \
        ../../common/probe.h ../../common/patterns.h ../../common/gpu.h \
-       ../../common/gpu-lifecycle.h
+       ../../common/gpu-lifecycle.h ../../common/coverage.h
 
 CFLAGS := -Wall -Wextra -Werror -O2
 
