@@ -9,7 +9,8 @@
 # UNKNOWN, never retried.
 #
 # Usage: run.sh <payload.elf> [--host H] [--port P] [--out DIR] [--timeout S]
-#                              [--firmware V] [--header-only]
+#                              [--firmware V] [--sdk-version V]
+#                              [--header-only] [--probe|--no-probe]
 #
 # Exit codes:
 #   0  the transcript has a RESULT line (or --header-only wrote its header)
@@ -22,23 +23,31 @@ HOST=192.168.8.170
 PORT=9021
 OUT=transcripts
 DEADLINE=30
-FIRMWARE=${PS5_FIRMWARE:-unknown}
+FIRMWARE_ARG=
+SDK_VERSION_ARG=
 HEADER_ONLY=0
+PROBE_MODE=auto
 ELF=
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+# shellcheck source=provenance.sh
+. "$HERE/provenance.sh"
+
 usage() {
     printf 'usage: %s <payload.elf> [--host H] [--port P] [--out DIR] [--timeout S]\n' \
         "$(basename "$0")"
-    printf '                              [--firmware V] [--header-only]\n'
+    printf '                              [--firmware V] [--sdk-version V]\n'
+    printf '                              [--header-only] [--probe|--no-probe]\n'
     printf '  --host H       console address (default %s)\n' "$HOST"
     printf '  --port P       loader port (default %s)\n' "$PORT"
     printf '  --out DIR      transcript directory (default %s)\n' "$OUT"
     printf '  --timeout S    read deadline in seconds (default %s)\n' "$DEADLINE"
-    printf '  --firmware V   console firmware for the header (default %s)\n' \
-        "${PS5_FIRMWARE:-unknown}"
+    printf '  --firmware V   console firmware (default: derive from the console)\n'
+    printf '  --sdk-version V  SDK release (default: derive from PS5_PAYLOAD_SDK)\n'
     printf '  --header-only  write the header and exit without contacting the console\n'
+    printf '  --probe        probe the console channels even with --header-only\n'
+    printf '  --no-probe     skip the console firmware probe\n'
     printf '\nExit: 0 = transcript has a RESULT line, 2 = loader not open,\n'
     printf '      3 = no RESULT (console stopped responding).\n'
 }
@@ -49,8 +58,11 @@ while [ $# -gt 0 ]; do
         --port) PORT=${2:?run.sh: --port needs a value}; shift 2 ;;
         --out) OUT=${2:?run.sh: --out needs a value}; shift 2 ;;
         --timeout) DEADLINE=${2:?run.sh: --timeout needs a value}; shift 2 ;;
-        --firmware) FIRMWARE=${2:?run.sh: --firmware needs a value}; shift 2 ;;
+        --firmware) FIRMWARE_ARG=${2:?run.sh: --firmware needs a value}; shift 2 ;;
+        --sdk-version) SDK_VERSION_ARG=${2:?run.sh: --sdk-version needs a value}; shift 2 ;;
         --header-only) HEADER_ONLY=1; shift ;;
+        --probe) PROBE_MODE=1; shift ;;
+        --no-probe) PROBE_MODE=0; shift ;;
         -h|--help) usage; exit 0 ;;
         -*) usage >&2; exit 64 ;;
         *)
@@ -75,7 +87,15 @@ case "$DEADLINE" in
     *[!0-9]*|'') printf 'run.sh: --timeout expects seconds (a non-negative integer)\n' >&2; exit 64 ;;
 esac
 
-[ -n "$FIRMWARE" ] || FIRMWARE=unknown
+# An explicit operator value wins over derivation; provenance_sdk_version and
+# provenance_firmware record that as source=flag. Keep the variables in the
+# environment-shaped form the library reads.
+if [ -n "$FIRMWARE_ARG" ]; then
+    PS5_FIRMWARE=$FIRMWARE_ARG
+fi
+if [ -n "$SDK_VERSION_ARG" ]; then
+    PS5_SDK_VERSION=$SDK_VERSION_ARG
+fi
 
 # Name the builder, SDK and firmware in the header. Each helper falls back to
 # "unknown" rather than guessing: a transcript that claims the wrong builder is
@@ -124,27 +144,53 @@ detect_sdk_path() {
     fi
 }
 
-detect_sdk_version() {
-    local path=$1 f
-
-    if [ -n "${PS5_SDK_VERSION:-}" ]; then
-        printf '%s' "$PS5_SDK_VERSION"
-        return
-    fi
-    if [ "$path" != unknown ]; then
-        for f in "$path/.ps5-sdk-version" "$path/VERSION" "$path/version"; do
-            if [ -r "$f" ]; then
-                head -n1 "$f"
-                return
-            fi
-        done
-    fi
-    printf 'unknown'
-}
-
 BUILDER=$(detect_builder)
 SDK_PATH=$(detect_sdk_path)
-SDK_VERSION=$(detect_sdk_version "$SDK_PATH")
+
+# Derive the SDK version and the console firmware before touching the loader.
+# The firmware probe has a deadline per channel and degrades to "unknown"; it
+# never turns a missing service into a guessed version (#48).
+provenance_sdk_version "$SDK_PATH"
+SDK_VERSION=$PROVENANCE_SDK_VERSION
+SDK_VERSION_SOURCE=$PROVENANCE_SDK_VERSION_SOURCE
+
+# Derive the console firmware. The probe has a deadline per channel and
+# degrades to "unknown"; it never turns a missing service into a guessed
+# version (#48). --header-only stays console-free unless --probe is explicit.
+if [ "$PROBE_MODE" = auto ]; then
+    if [ "$HEADER_ONLY" -eq 1 ]; then
+        PROBE_MODE=0
+    else
+        PROBE_MODE=1
+    fi
+fi
+
+resolve_firmware() {
+    if [ "$PROBE_MODE" -eq 1 ]; then
+        provenance_firmware "$HOST" 9100 3232 2121
+        FIRMWARE=$PROVENANCE_FIRMWARE
+        FIRMWARE_SOURCE=$PROVENANCE_FIRMWARE_SOURCE
+        FIRMWARE_PROBE=$PROVENANCE_FIRMWARE_PROBE
+    elif [ -n "${PS5_FIRMWARE:-}" ]; then
+        FIRMWARE=$PS5_FIRMWARE
+        FIRMWARE_SOURCE=flag
+        FIRMWARE_PROBE=flag
+    else
+        FIRMWARE=unknown
+        FIRMWARE_SOURCE=none
+        FIRMWARE_PROBE=skipped
+    fi
+}
+
+# Say exactly what was tried and how to override it, rather than writing a
+# guess. The header also carries firmware_probe=, but the operator sees stderr.
+report_missing_firmware() {
+    if [ "$FIRMWARE" = unknown ] && [ "$PROBE_MODE" -eq 1 ]; then
+        printf 'run.sh: firmware not derived (tried: %s)\n' "$FIRMWARE_PROBE" >&2
+        printf 'run.sh: pass --firmware V or set PS5_FIRMWARE=V; the version is in\n' >&2
+        printf 'run.sh: Settings > System > System Software on the console\n' >&2
+    fi
+}
 
 SIZE=$(stat -c %s "$ELF")
 SHA256=$(sha256sum "$ELF")
@@ -165,7 +211,10 @@ write_header() {
         printf 'builder=%s\n' "$BUILDER"
         printf 'sdk=%s\n' "$SDK_PATH"
         printf 'sdk_version=%s\n' "$SDK_VERSION"
+        printf 'sdk_version_source=%s\n' "$SDK_VERSION_SOURCE"
         printf 'firmware=%s\n' "$FIRMWARE"
+        printf 'firmware_source=%s\n' "$FIRMWARE_SOURCE"
+        printf 'firmware_probe=%s\n' "$FIRMWARE_PROBE"
         printf 'status=%s\n' "$reachability"
         printf 'timestamp=%s\n' "$(date +%Y-%m-%dT%H:%M:%S%z)"
         printf '\n'
@@ -175,6 +224,8 @@ write_header() {
 # --header-only exists so the host test can pin the header without a console.
 if [ "$HEADER_ONLY" -eq 1 ]; then
     reachability=header-only
+    resolve_firmware
+    report_missing_firmware
     mkdir -p "$OUT"
     write_header
     cat "$log"
@@ -200,6 +251,12 @@ if [ "$status_rc" -ne 0 ]; then
     printf '%s\n' "$status_out" >&2
     exit 2
 fi
+
+# The loader is up, so the console is worth asking for its firmware. If no
+# channel answers, say exactly what was tried and how to override it rather
+# than writing a guess.
+resolve_firmware
+report_missing_firmware
 
 mkdir -p "$OUT"
 write_header

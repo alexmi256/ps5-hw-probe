@@ -107,11 +107,69 @@ A transcript is only useful if it names its builder. Every run records:
 `tools/run.sh` writes all three into the log header as `builder=`, `sdk=` /
 `sdk_version=` and `firmware=`. The builder comes from `PS5_BUILDER`, the
 container build-environment file, the `ps5-hw-probe-build` image id, or
-`clang --version`; the SDK comes from `PS5_PAYLOAD_SDK` / the usual install
-locations and `PS5_SDK_VERSION`; the firmware comes from `--firmware` or
-`PS5_FIRMWARE`. Any value that cannot be determined is written as `unknown`,
-never guessed. `tools/run.sh --header-only` writes the same header without
-contacting a console, which is how the host test pins it.
+`clang --version`. The SDK version and the firmware are derived by
+`tools/provenance.sh`; an explicit operator value always wins over derivation.
+
+**SDK version precedence** (first row that yields a value wins):
+
+| # | source | recorded as |
+|---|---|---|
+| 1 | `--sdk-version V` or `PS5_SDK_VERSION=V` | `sdk_version_source=flag` |
+| 2 | `VERSION`, `version.txt`, `version` or `.ps5-sdk-version` in `$PS5_PAYLOAD_SDK` | `sdk_version_source=file` |
+| 3 | `git -C "$PS5_PAYLOAD_SDK" describe --always --dirty` when the SDK is a git tree | `sdk_version_source=git` |
+| 4 | the bundled compiler, `$PS5_PAYLOAD_SDK/bin/clang --version` (then `host/bin/clang`, `toolchain/bin/clang`) | `sdk_version_source=toolchain` |
+| 5 | nothing | `sdk_version=unknown`, `sdk_version_source=none` |
+
+**Firmware precedence** (first row that yields a value wins):
+
+| # | channel | recorded as |
+|---|---|---|
+| 1 | `--firmware V` or `PS5_FIRMWARE=V` | `firmware_source=flag` |
+| 2 | `ps5_info{firmware="13.60"}` from `ps5-exporter` on port 9100 | `firmware_source=metrics` |
+| 3 | an explicit firmware or system-software version line in `/dev/klog` on port 3232 | `firmware_source=klog` |
+| 4 | a one-line `/data/ps5-hw-probe/firmware` or `firmware.txt` fetched over FTP port 2121 | `firmware_source=file` |
+| 5 | nothing | `firmware=unknown`, `firmware_source=none` |
+
+Nothing is guessed. When the firmware cannot be derived, `firmware_probe=` lists
+every channel tried and whether it answered, for example
+`firmware_probe=metrics:no klog:no file:no`, and the tools say how to override
+it. The channels are tried in the order above and the search stops at the first
+one that answers; an untried channel is not listed.
+
+- **metrics** is the reliable channel: `ps5-exporter` publishes the kernel's
+  firmware version in the `ps5_info` labels. It is optional, so a console without
+  it reports `metrics:no`.
+- **klog** is best effort. `klogsrv` forwards new `/dev/klog` messages and sends
+  no banner when a client connects, so the probe scans a short window of the
+  stream for a line that explicitly names a firmware or system-software version.
+  Silence is `klog:no`.
+- **file** is owner-maintained. No stock console file is documented to contain
+  the firmware version verbatim, so the channel reads a one-line file the owner
+  can create once over FTP (`docs/08-runbook.md`).
+
+`tools/run.sh --header-only` writes the same header without contacting a
+console; add `--probe` when you want it to try the metrics, klog and FTP
+channels anyway. Any value that cannot be determined is written as `unknown`,
+never guessed.
+
+**A PASS with incomplete provenance still exits 3.** The hardware verdict is the
+payload's `RESULT:` line, not the provenance. When that verdict is PASS but a
+required header field is missing, a burn-in runner exits 3 (evidence incomplete)
+and prints the verdict and a one-line summary before the header complaints:
+
+```text
+vram-burn-in.sh: RESULT: PASS
+summary verdict=PASS provenance=INCOMPLETE missing=sdk_version,firmware
+vram-burn-in.sh: transcript header sdk_version is missing or unknown
+vram-burn-in.sh: SDK version not derived; pass --sdk-version V or set PS5_SDK_VERSION=V
+vram-burn-in.sh: transcript header firmware is missing or unknown
+vram-burn-in.sh: firmware not derived (probe: metrics:no klog:no file:no); pass --firmware V or set PS5_FIRMWARE=V
+```
+
+The summary is first so a correct run is never buried under header complaints.
+`tools/burn-in.sh --check-evidence FILE`, `tools/vram-burn-in.sh
+--check-evidence FILE` and `tools/vram-frame-burn-in.sh --check-evidence FILE`
+run the same check against a saved transcript without a console.
 
 ## Code rules
 

@@ -34,6 +34,7 @@
 #                                             [--firmware V] [--force]
 #                                             [--dry-run]
 #       vram-frame-burn-in.sh --check-log FILE [--now EPOCH] [--force]
+#       vram-frame-burn-in.sh --check-evidence FILE [--verdict V]
 #
 # Exit codes:
 #   0  a valid RESULT line and a named transcript were captured, or --dry-run
@@ -51,6 +52,8 @@ PROG="$(basename "$0")"
 
 # shellcheck source=log-guard.sh
 . "$HERE/log-guard.sh"
+# shellcheck source=provenance.sh
+. "$HERE/provenance.sh"
 
 HOST=192.168.8.170
 FTP_PORT=2121
@@ -63,6 +66,9 @@ FIRMWARE=${PS5_FIRMWARE:-}
 FORCE=0
 DRY_RUN=0
 CHECK_LOG=
+CHECK_EVIDENCE=
+EVIDENCE_VERDICT='RESULT: PASS'
+EVIDENCE_VERDICT_SET=0
 NOW_OVERRIDE=
 MARGIN_S=120
 DEFAULT_EXPECTED_S=300
@@ -104,6 +110,9 @@ usage() {
     printf '                 verdict may be overwritten or lost\n'
     printf '  --dry-run      print the effective config and exit (no console)\n'
     printf '  --check-log F  apply the overlap check to a saved log and exit (no console)\n'
+    printf '  --check-evidence F  check a saved run.sh transcript and print the\n'
+    printf '                 provenance summary (no console)\n'
+    printf '  --verdict V    verdict for --check-evidence (default "RESULT: PASS")\n'
     printf '  --now EPOCH    clock for --check-log (default: now)\n'
     printf '\nExit: 0 = valid RESULT + named transcript, 3 = no valid evidence,\n'
     printf '75 = another run is still in flight (use --force to override).\n'
@@ -128,6 +137,8 @@ while [ $# -gt 0 ]; do
         --force) FORCE=1; shift ;;
         --dry-run) DRY_RUN=1; shift ;;
         --check-log) CHECK_LOG=${2:?$PROG: --check-log needs a value}; shift 2 ;;
+        --check-evidence) CHECK_EVIDENCE=${2:?$PROG: --check-evidence needs a value}; shift 2 ;;
+        --verdict) EVIDENCE_VERDICT=${2:?$PROG: --verdict needs a value}; EVIDENCE_VERDICT_SET=1; shift 2 ;;
         --now) NOW_OVERRIDE=${2:?$PROG: --now needs a value}; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         -*) usage >&2; exit 64 ;;
@@ -146,9 +157,23 @@ if [ -n "$NOW_OVERRIDE" ] && [ -z "$CHECK_LOG" ]; then
     printf '%s: --now is only valid with --check-log\n' "$PROG" >&2
     exit 64
 fi
+if [ "$EVIDENCE_VERDICT_SET" -eq 1 ] && [ -z "$CHECK_EVIDENCE" ]; then
+    printf '%s: --verdict is only valid with --check-evidence\n' "$PROG" >&2
+    exit 64
+fi
 if [ -n "$NOW_OVERRIDE" ] && ! is_uint "$NOW_OVERRIDE"; then
     printf '%s: --now expects a non-negative integer\n' "$PROG" >&2
     exit 64
+fi
+
+# --check-evidence is the console-free form of the header gate. It is what the
+# host test uses to pin the summary order and the per-field messages.
+if [ -n "$CHECK_EVIDENCE" ]; then
+    [ -f "$CHECK_EVIDENCE" ] || { printf '%s: no such transcript: %s\n' "$PROG" "$CHECK_EVIDENCE" >&2; exit 66; }
+    [ -r "$CHECK_EVIDENCE" ] || { printf '%s: not readable: %s\n' "$PROG" "$CHECK_EVIDENCE" >&2; exit 66; }
+    rc=0
+    provenance_report "$PROG" "$CHECK_EVIDENCE" "$EVIDENCE_VERDICT" || rc=$?
+    exit "$rc"
 fi
 
 # --check-log is the console-free form of the pre-flight check. It is what the
@@ -465,38 +490,34 @@ evidence_ok=1
 
 result_count="$(grep -c '^RESULT:' "$tmp_block" || true)"
 last_line="$(awk 'NF { last=$0 } END { print last }' "$tmp_block")"
+block_bad=0
 case "$last_line" in
     "RESULT: PASS"|"RESULT: FAIL "*|"RESULT: SKIP "*) : ;;
-    *)
-        printf '%s: last line of run %s is not a valid RESULT: %s\n' \
-            "$PROG" "$RUN_ID" "$last_line" >&2
-        evidence_ok=0
-        ;;
+    *) block_bad=1; evidence_ok=0 ;;
 esac
+count_bad=0
 if [ "$result_count" -ne 1 ]; then
-    printf '%s: run %s has %s RESULT lines, want exactly 1\n' \
-        "$PROG" "$RUN_ID" "$result_count" >&2
+    count_bad=1
     evidence_ok=0
 fi
 
-if [ -z "$dest_transcript" ]; then
-    printf '%s: no run.sh transcript found; header cannot be checked\n' "$PROG" >&2
-    evidence_ok=0
-else
-    for key in builder sdk sdk_version firmware; do
-        value="$(sed -nE "s/^${key}=(.*)$/\1/p" "$dest_transcript" | head -n1)"
-        if [ -z "$value" ] || [ "$value" = unknown ]; then
-            printf '%s: transcript header %s is missing or unknown\n' \
-                "$PROG" "$key" >&2
-            evidence_ok=0
-        fi
-    done
+# The verdict line and the provenance summary come first: a correct hardware
+# verdict must not be buried under header complaints (#48). provenance_report
+# then names every missing field and says how to override it.
+provenance_report "$PROG" "$dest_transcript" "$verdict" || evidence_ok=0
+
+if [ "$block_bad" -eq 1 ]; then
+    printf '%s: last line of run %s is not a valid RESULT: %s\n' \
+        "$PROG" "$RUN_ID" "$last_line" >&2
+fi
+if [ "$count_bad" -eq 1 ]; then
+    printf '%s: run %s has %s RESULT lines, want exactly 1\n' \
+        "$PROG" "$RUN_ID" "$result_count" >&2
 fi
 
 soak_line="$(awk '/^frame_soak=/{ print; exit }' "$tmp_block")"
 verified="$(printf '%s\n' "$soak_line" \
     | sed -nE 's/.* verified_bytes=([0-9]+).*/\1/p')"
-printf '%s: %s\n' "$PROG" "$verdict"
 printf '%s: verified_bytes=%s\n' "$PROG" "${verified:-0}"
 printf '%s: log -> %s\n' "$PROG" "$dest"
 if [ -n "$dest_transcript" ]; then
