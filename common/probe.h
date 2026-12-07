@@ -1,6 +1,9 @@
 #ifndef PS5_PROBE_PROBE_H
 #define PS5_PROBE_PROBE_H
 
+#include <stddef.h>
+#include <stdint.h>
+
 /*
  * Shared output channel for hardware-probe payloads.
  *
@@ -58,6 +61,25 @@ int probe_open_mode(const char *name, const char *version, probe_log_mode mode);
 
 /* "append" or "truncate": the config-file spelling, for a config record. */
 const char *probe_log_mode_name(probe_log_mode mode);
+
+/*
+ * Whether the per-iteration records (the submit/dispatch/frame lines) for
+ * 0-based `iteration` should be written. `log_every` is the config value; 0 is
+ * treated as 1. Every Nth iteration is written, and `last` is always written
+ * whatever the interval is, so the final frame/dispatch is never sampled away.
+ *
+ * The per-iteration records themselves stay O(1) lines: sampling changes how
+ * often that fixed-size group is written, never how much one iteration writes.
+ */
+int probe_log_iteration(uint64_t iteration, unsigned log_every, int last);
+
+/*
+ * Whether a histogram should be written after a full-region verify. A clean
+ * non-final verify is silent; an iteration with mismatches writes one; the
+ * final verify always writes exactly one, clean or not. The caller still owns
+ * the 16 bucket records and must not emit them twice for the final verify.
+ */
+int probe_log_histogram(int verified, size_t mismatches, int last);
 
 /*
  * The probe name and version passed to the last successful open, or "unknown"

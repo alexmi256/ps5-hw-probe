@@ -719,11 +719,13 @@ complement of the expected pattern, dispatch one compute shader that writes a
 then verify every 32-bit word from the CPU. The prefill is rewritten before
 every dispatch, so a round that does nothing is visible even after a clean one.
 A mismatch is reported with its byte offset, expected and got value, plus a
-16-bucket histogram over the region
-(`payloads/vram-pattern/src/main.c`; `payloads/vram-pattern/src/vram.c`). The
-shader code, parameter block, completion marker and command buffer live in a
-separate 64 KiB control region, so the verified surface contains only the
-pattern.
+16-bucket histogram over the region; a clean verify writes no histogram, and the
+final verify always writes exactly one
+(`payloads/vram-pattern/src/main.c`; `payloads/vram-pattern/src/vram.c`).
+`log_every=N` samples the per-dispatch records and the summary records
+`sampled=1/N` (`docs/03-conventions.md`, "Log budget"). The shader code,
+parameter block, completion marker and command buffer live in a separate 64 KiB
+control region, so the verified surface contains only the pattern.
 
 **Build.** The compute shader is assembled inside the reference container with
 `llvm-mc-18` / `llvm-objcopy-18` (part of the image's `llvm-18` package) and
@@ -746,8 +748,9 @@ fi
 ```
 
 **Configure.** Defaults are 1 MiB, one dispatch, `seconds=0` (single pass),
-`tick_s=60`, `verify_every=1`, fence 5000 ms, init watchdog 5000 ms and no
-teardown calls (`payloads/vram-pattern/src/config.h`). `size_mib` is clamped to
+`tick_s=60`, `verify_every=1`, fence 5000 ms, init watchdog 5000 ms, no
+teardown calls and `log_every=1` (`payloads/vram-pattern/src/config.h`).
+`size_mib` is clamped to
 1..64; a request above 32 MiB is allowed for measuring the threshold but writes
 a warning record, because castation's `gpu_memory.cpp` saw 1 MiB work while
 32 MiB made every submission time out with the dispatch held identical.
@@ -762,6 +765,7 @@ seed=24242
 fence_timeout_ms=5000
 init_timeout_ms=5000
 teardown_call=0
+log_every=60
 EOF
 put /data/ps5-hw-probe/vram-pattern.conf /tmp/vram-pattern.conf
 ```
@@ -818,13 +822,13 @@ would not close the whole GPU question even after it runs.
 | `surface=allocate=...` / `surface=map=...` | the pattern surface exists |
 | `control=allocate=...` / `control=map=...` | shader, parameters and command words exist separately |
 | `shader=bytes=... builder=llvm-mc-18` | the embedded shader is present |
-| `dispatch_plan groups=... words=... threads_per_group=64 seconds=... tick_s=... verify_every=...` | how many words and groups, and the soak schedule |
+| `dispatch_plan groups=... words=... threads_per_group=64 seconds=... tick_s=... verify_every=... log_every=...` | how many words and groups, the soak schedule and the log interval |
 | `submit dispatch=<n> rc=pending` | written before the call; if this is the last line, this is the call that blocked |
 | `dispatch=<n> groups=... size_mib=... submit=0x... suspend=0x... fence_us=... verified=<0\|1> mismatches=...` | one submission: call results, completion time and (when verified) mismatch count |
 | `bad dispatch=... offset=... expected=... got=...` | the first eight failing words |
-| `histogram dispatch=... bucket=... offset=...-... count=...` | a wandering fault or a single region |
+| `histogram dispatch=... bucket=... offset=...-... count=...` | a wandering fault or a single region; written on a mismatch and once at the end, never per clean verify |
 | `tick elapsed_s=... dispatches=... bytes=... mismatches=...` | cumulative progress every `tick_s`, so a hang leaves a readable tail |
-| `summary dispatches=... completed=... size_mib=... groups=... mismatches=... submit_errors=... fence_timeout=...` | the run totals |
+| `summary dispatches=... completed=... size_mib=... groups=... mismatches=... submit_errors=... fence_timeout=... sampled=1/<n>` | the run totals and the per-iteration sampling interval |
 | `soak=size_mib=... dispatches=... bytes=... verified_bytes=... seconds=... throughput_mib_s=... mismatches=...` | the final totals and measured dispatch throughput |
 | `gpu-busy=kept reason=fence-timeout` | the stack may be wedged; reboot |
 | `RESULT: ...` | the verdict |
@@ -868,7 +872,7 @@ make -C payloads/vram-frame-soak
 
 **Configure.** Defaults are 4 MiB, `seconds=60`, `frames=0` (no frame-count
 limit), `tick_s=60`, `verify_every=1`, `flip_timeout_s=5`, fence 5000 ms, init
-watchdog 5000 ms and no teardown calls
+watchdog 5000 ms, no teardown calls and `log_every=1`
 (`payloads/vram-frame-soak/src/config.h`). `size_mib` is clamped to 1..32.
 `seconds` and `frames` are two independent limits; the run stops at whichever
 comes first. `frames=0` and `seconds=0` together mean one frame, never an
@@ -886,6 +890,7 @@ seed=24242
 fence_timeout_ms=5000
 init_timeout_ms=5000
 teardown_call=0
+log_every=10
 EOF
 put /data/ps5-hw-probe/vram-frame-soak.conf /tmp/vram-frame-soak.conf
 ```
@@ -944,7 +949,8 @@ does not explain those.
 | `submit frame=... slot=... rc=pending` | written before the driver call; if it is the last line, this is the call that blocked |
 | `dispatch frame=... slot=... submit=... suspend=... fence_us=... fenced=...` | one queued dispatch and its own bounded fence |
 | `frame=... submit=... suspend=... fence_us=... flip=... mismatches=... queue=... dispatches=...` | one frame's aggregated call results, longest fence and verify result |
-| `summary ... kernel=... present=... queue_depth=...` | which kernel ran, whether VideoOut ran, and how deep the queue was |
+| `histogram frame=... bucket=... offset=...-... count=...` | written on a mismatch and once at the end, never for every clean verify |
+| `summary ... kernel=... present=... queue_depth=... sampled=1/<n>` | which kernel ran, whether VideoOut ran, how deep the queue was and the sampling interval |
 | `bad frame=... offset=... expected=... got=...` | the first eight failing words |
 | `tick elapsed_s=... frames=... bytes=... mismatches=... fps=...` | cumulative progress every `tick_s`, so a hang leaves a readable tail |
 | `frame_soak=frames=... bytes=... verified_bytes=... seconds=... fps=... mismatches=...` | the final totals and measured frame rate |

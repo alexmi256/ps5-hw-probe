@@ -17,7 +17,9 @@
  *      pattern, dispatch, suspend, wait on a bounded completion marker, flip,
  *      and wait for the vblank under a deadline;
  *   4. verify the whole pattern region on the CPU every `verify_every` frames
- *      and always after the last one, reporting bad offsets and a histogram;
+ *      and always after the last one, reporting bad offsets and a histogram
+ *      only when that verify found mismatches (issue #53; the final verify
+ *      always writes one, so a clean run has exactly one histogram);
  *   5. stop when `seconds` elapses, or when `frames` frames have run, whichever
  *      comes first. `frames=0` is unlimited within `seconds`, `seconds=0` is
  *      unlimited within `frames`, and both zero is one frame — never an
@@ -40,6 +42,11 @@
  *   tick elapsed_s=<n> frames=<n> bytes=<n> mismatches=<n> fps=<n>
  *   frame_soak=frames=<n> bytes=<n> verified_bytes=<n> seconds=<n> fps=<n>
  *              mismatches=<n>
+ *
+ * `log_every=N` samples the per-frame submit/dispatch/frame records so a long
+ * run stays readable; the final frame always writes its group and the summary
+ * records `sampled=1/N`. Histograms are written only for a verify that found
+ * mismatches, plus one at the end. See docs/03-conventions.md, "Log budget".
  *
  * With present=1 VideoOut is not optional. If the open or registration fails
  * the run says `RESULT: SKIP videout open=<rc>` or
@@ -449,14 +456,15 @@ int main(void)
                  "tick_s=%u frames=%llu verify_every=%u flip_timeout_s=%u "
                  "seed=%lu fence_timeout_ms=%u init_timeout_ms=%u "
                  "teardown_call=%u kernel=%s burn_iters=%u queue_depth=%u "
-                 "present=%u log_mode=%s rejected=%lu",
+                 "present=%u log_every=%u log_mode=%s rejected=%lu",
                  (unsigned long)cfg.size_mib,
                  (unsigned long long)cfg.requested_size_mib, cfg.seconds,
                  cfg.tick_s, (unsigned long long)cfg.frames, cfg.verify_every,
                  cfg.flip_timeout_s, (unsigned long)cfg.seed,
                  cfg.fence_timeout_ms, cfg.init_timeout_ms, cfg.teardown_call,
                  vram_kernel_name(cfg.kernel), cfg.burn_iters, cfg.queue_depth,
-                 cfg.present, probe_log_mode_name(cfg.log_mode),
+                 cfg.present, cfg.log_every,
+                 probe_log_mode_name(cfg.log_mode),
                  (unsigned long)rejected);
     probe_record("requested=%llu effective_mib=%lu",
                  (unsigned long long)cfg.requested_size_mib,
@@ -660,12 +668,12 @@ int main(void)
     probe_record("dispatch_plan groups=%lu words=%u threads_per_group=%u "
                  "kernel=%s burn_iters=%u stride=%u scratch_words=%u "
                  "queue_depth=%u present=%u seconds=%u frames=%llu tick_s=%u "
-                 "verify_every=%u",
+                 "verify_every=%u log_every=%u",
                  groups, params->count, (unsigned)VRAM_WORDS_PER_GROUP,
                  vram_kernel_name(kernel), params->iters, params->stride,
                  params->scratch_words, cfg.queue_depth, cfg.present,
                  cfg.seconds, (unsigned long long)cfg.frames, cfg.tick_s,
-                 cfg.verify_every);
+                 cfg.verify_every, cfg.log_every);
 
     /* 6. VideoOut: open, allocate and register the frame buffers. This is
      * castation's gpu_probe_present.hpp `show_triangle()` sequence and the
@@ -821,6 +829,23 @@ frame_loop:
         int verify;
         size_t verify_mismatches = 0;
         uint64_t now;
+        uint64_t loop_start_us;
+        int predicted_last;
+        int log_iteration;
+
+        /* The submit records are written before the driver call, so the last
+         * frame is predicted here: a frame-count limit is exact, and a timed
+         * run is already past its deadline only on the final frame. The
+         * aggregated frame line below is always logged when `done` is set, so
+         * even a deadline crossed during this frame keeps its tail. */
+        loop_start_us = now_us();
+        predicted_last =
+            (sched.frames != 0 && frame_index + 1u >= sched.frames) ||
+            (sched.seconds != 0 && frame_index != 0 &&
+             loop_start_us >= state.deadline_us) ||
+            (sched.seconds == 0 && sched.frames == 0 && frame_index == 0);
+        log_iteration =
+            probe_log_iteration(frame_index, cfg.log_every, predicted_last);
 
         /* One seed per frame, shared by every queued dispatch, so the final
          * surface is the same pattern the verifier expects no matter which
@@ -871,8 +896,10 @@ frame_loop:
             desc.pad[1] = 0;
             desc.pad[2] = 0;
 
-            probe_record("submit frame=%llu slot=%u rc=pending",
-                         (unsigned long long)(frame_index + 1u), slot);
+            if (log_iteration) {
+                probe_record("submit frame=%llu slot=%u rc=pending",
+                             (unsigned long long)(frame_index + 1u), slot);
+            }
             submit_rc[slot] = gpu_submit_then_suspend(&ep, &desc,
                                                       &suspend_rc[slot]);
             gpu_watchdog_disarm();
@@ -905,11 +932,14 @@ frame_loop:
             } else {
                 timed_out = 1;
             }
-            probe_record("dispatch frame=%llu slot=%u submit=0x%08x "
-                         "suspend=0x%08x fence_us=%llu fenced=%d",
-                         (unsigned long long)state.frames, slot,
-                         (unsigned)submit_rc[slot], (unsigned)suspend_rc[slot],
-                         (unsigned long long)fence_us[slot], fenced[slot]);
+            if (log_iteration) {
+                probe_record("dispatch frame=%llu slot=%u submit=0x%08x "
+                             "suspend=0x%08x fence_us=%llu fenced=%d",
+                             (unsigned long long)state.frames, slot,
+                             (unsigned)submit_rc[slot],
+                             (unsigned)suspend_rc[slot],
+                             (unsigned long long)fence_us[slot], fenced[slot]);
+            }
         }
 
         /* Count only dispatches that actually fenced: bytes that a failed
@@ -979,18 +1009,21 @@ frame_loop:
                              (unsigned)ver.bad[i].expected,
                              (unsigned)ver.bad[i].got);
             }
-            for (i = 0; i < VRAM_HISTOGRAM_BUCKETS; i++) {
-                size_t lo = (size_t)(((uint64_t)surface_bytes * i) /
-                                     VRAM_HISTOGRAM_BUCKETS);
-                size_t hi = (size_t)(((uint64_t)surface_bytes * (i + 1u)) /
-                                     VRAM_HISTOGRAM_BUCKETS);
+            if (probe_log_histogram(1, verify_mismatches, done)) {
+                for (i = 0; i < VRAM_HISTOGRAM_BUCKETS; i++) {
+                    size_t lo = (size_t)(((uint64_t)surface_bytes * i) /
+                                         VRAM_HISTOGRAM_BUCKETS);
+                    size_t hi =
+                        (size_t)(((uint64_t)surface_bytes * (i + 1u)) /
+                                 VRAM_HISTOGRAM_BUCKETS);
 
-                probe_record("histogram frame=%llu bucket=%lu "
-                             "offset=0x%lx-0x%lx count=%lu",
-                             (unsigned long long)state.frames,
-                             (unsigned long)i, (unsigned long)lo,
-                             (unsigned long)hi,
-                             (unsigned long)ver.histogram[i]);
+                    probe_record("histogram frame=%llu bucket=%lu "
+                                 "offset=0x%lx-0x%lx count=%lu",
+                                 (unsigned long long)state.frames,
+                                 (unsigned long)i, (unsigned long)lo,
+                                 (unsigned long)hi,
+                                 (unsigned long)ver.histogram[i]);
+                }
             }
         }
 
@@ -1000,14 +1033,17 @@ frame_loop:
             snprintf(flip_text, sizeof flip_text, "0x%08x",
                      (unsigned)flip_rc);
         }
-        probe_record("frame=%llu submit=0x%08x suspend=0x%08x fence_us=%llu "
-                     "flip=%s mismatches=%lu queue=%u dispatches=%u",
-                     (unsigned long long)state.frames,
-                     (unsigned)first_submit_error,
-                     (unsigned)first_suspend_error,
-                     (unsigned long long)max_fence_us, flip_text,
-                     (unsigned long)verify_mismatches,
-                     cfg.queue_depth, fenced_count);
+        if (probe_log_iteration(frame_index, cfg.log_every, done)) {
+            probe_record("frame=%llu submit=0x%08x suspend=0x%08x "
+                         "fence_us=%llu flip=%s mismatches=%lu queue=%u "
+                         "dispatches=%u",
+                         (unsigned long long)state.frames,
+                         (unsigned)first_submit_error,
+                         (unsigned)first_suspend_error,
+                         (unsigned long long)max_fence_us, flip_text,
+                         (unsigned long)verify_mismatches,
+                         cfg.queue_depth, fenced_count);
+        }
 
         {
             uint64_t tick_now = now_us();
@@ -1049,13 +1085,13 @@ frame_loop:
         probe_record("summary frames=%llu dispatches=%u size_mib=%lu "
                      "groups=%lu kernel=%s burn_iters=%u queue_depth=%u "
                      "present=%u mismatches=%llu submit_errors=%u "
-                     "flip_errors=%u fence_timeout=%d",
+                     "flip_errors=%u fence_timeout=%d sampled=1/%u",
                      (unsigned long long)state.frames, completed,
                      (unsigned long)used_mib, groups,
                      vram_kernel_name(kernel), cfg.burn_iters,
                      cfg.queue_depth, cfg.present,
                      (unsigned long long)state.mismatches, submit_errors,
-                     flip_errors, timed_out);
+                     flip_errors, timed_out, cfg.log_every);
 
         result_failed = errors64 > (uint64_t)INT_MAX ? INT_MAX
                                                      : (int)errors64;

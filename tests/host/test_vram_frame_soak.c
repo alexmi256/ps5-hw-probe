@@ -65,6 +65,7 @@ static void test_config_defaults(void)
     CHECK(cfg.queue_depth == 1u, "default queue_depth %u, want 1",
           cfg.queue_depth);
     CHECK(cfg.present == 1u, "default present %u, want 1", cfg.present);
+    CHECK(cfg.log_every == 1u, "default log_every %u, want 1", cfg.log_every);
     CHECK(cfg.log_mode == PROBE_LOG_MODE_APPEND,
           "default log_mode is not append");
 }
@@ -220,6 +221,17 @@ static void test_config_clamps(void)
     CHECK(PARSE(&cfg, "present=7") == 0, "present=7 rejected");
     CHECK(cfg.present == 1u, "present=7 was not clamped, got %u", cfg.present);
 
+    CHECK(PARSE(&cfg, "log_every=0") == 0, "log_every=0 rejected");
+    CHECK(cfg.log_every == 1u, "log_every=0 was not clamped, got %u",
+          cfg.log_every);
+    CHECK(PARSE(&cfg, "log_every=10") == 0, "log_every=10 rejected");
+    CHECK(cfg.log_every == 10u, "log_every=10 became %u", cfg.log_every);
+    CHECK(PARSE(&cfg, "log_every=1000001") == 0,
+          "log_every=1000001 rejected");
+    CHECK(cfg.log_every == 1000000u,
+          "log_every above the maximum was not clamped, got %u",
+          cfg.log_every);
+
     CHECK(PARSE(&cfg, "seed=0") == 0, "seed=0 rejected");
     CHECK(cfg.seed == 0ull, "seed=0 became %llu",
           (unsigned long long)cfg.seed);
@@ -258,6 +270,8 @@ static void test_config_rejects_malformed(void)
           "a rejected value changed size_mib to %zu", cfg.size_mib);
     CHECK(PARSE(&cfg, "seconds=-1") == -1, "negative seconds was accepted");
     CHECK(PARSE(&cfg, "frames=12x") == -1, "trailing junk was accepted");
+    CHECK(PARSE(&cfg, "log_every=often") == -1,
+          "garbage log_every was accepted");
     CHECK(PARSE(&cfg, "# comment") == 0, "comment was rejected");
     CHECK(PARSE(&cfg, "  ") == 0, "blank line was rejected");
     CHECK(PARSE(&cfg, "unknown_key=3") == 0, "unknown key was rejected");

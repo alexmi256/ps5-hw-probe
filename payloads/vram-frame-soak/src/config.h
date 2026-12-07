@@ -26,6 +26,10 @@
  * dispatches per frame, each with its own fence) and `present=0|1`
  * (VideoOut/flip/vblank, or dispatch only). Selecting `burn` when its binary
  * was not assembled is a run-time SKIP, never a fallback to fill.
+ *
+ * Issue #53 adds `log_every` (default 1): every Nth frame writes its
+ * per-iteration records, and the final frame always does, so a multi-hour run
+ * can trade per-frame detail for a readable log without losing its tail.
  */
 
 #include <stddef.h>
@@ -56,6 +60,8 @@
 #define VRAM_FRAME_CONFIG_QUEUE_DEPTH_MAX 4u
 #define VRAM_FRAME_CONFIG_PRESENT_MIN 0u
 #define VRAM_FRAME_CONFIG_PRESENT_MAX 1u
+#define VRAM_FRAME_CONFIG_LOG_EVERY_MIN 1u
+#define VRAM_FRAME_CONFIG_LOG_EVERY_MAX 1000000u
 
 /* Defaults, applied when the file is absent or a key is missing. The default
  * run is bounded: 60 s, 4 MiB, one dispatch and one flip per frame. */
@@ -72,6 +78,7 @@
 #define VRAM_FRAME_CONFIG_DEFAULT_BURN_ITERS 1000u
 #define VRAM_FRAME_CONFIG_DEFAULT_QUEUE_DEPTH 1u
 #define VRAM_FRAME_CONFIG_DEFAULT_PRESENT 1u
+#define VRAM_FRAME_CONFIG_DEFAULT_LOG_EVERY 1u
 
 /*
  * The work the shader does per thread. `fill` is the proven vram-pattern
@@ -124,6 +131,7 @@ typedef struct {
     unsigned burn_iters;         /* burn loop iterations per thread */
     unsigned queue_depth;        /* dispatches submitted back-to-back per frame */
     unsigned present;            /* 1 = flip and wait for vblank; 0 = dispatch only */
+    unsigned log_every;          /* write every Nth frame's per-iteration records */
     probe_log_mode log_mode;     /* append (default) or truncate at open */
 } vram_frame_config;
 
@@ -157,8 +165,9 @@ void vram_frame_config_init(vram_frame_config *cfg);
  * VRAM_FRAME_CONFIG_BURN_ITERS_MAX]; queue_depth to
  * [VRAM_FRAME_CONFIG_QUEUE_DEPTH_MIN, VRAM_FRAME_CONFIG_QUEUE_DEPTH_MAX] and
  * present to [VRAM_FRAME_CONFIG_PRESENT_MIN,
- * VRAM_FRAME_CONFIG_PRESENT_MAX]; log_mode accepts only append|truncate; the
- * seed accepts any uint64_t.
+ * VRAM_FRAME_CONFIG_PRESENT_MAX]; log_every to
+ * [VRAM_FRAME_CONFIG_LOG_EVERY_MIN, VRAM_FRAME_CONFIG_LOG_EVERY_MAX];
+ * log_mode accepts only append|truncate; the seed accepts any uint64_t.
  */
 int vram_frame_config_parse_line(vram_frame_config *cfg, const char *line,
                                  size_t len);

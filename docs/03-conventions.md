@@ -204,6 +204,43 @@ The console firmware and builder belong to the transcript header written by
 - A test that cannot run (no GPU context, allocation refused) prints
   `RESULT: SKIP <reason>` and exits 0 — a skip is a result, not a failure.
 
+### Log budget
+
+A per-iteration record group is O(1) lines: one `submit … rc=pending` marker
+per queued call, one result line per dispatch, and one aggregated
+`frame=`/`dispatch=` line. The group's size does not grow with the run, the
+region size, or the mismatch count. A full-region verify adds sixteen histogram
+lines only when that verify found mismatches, and exactly once at the end of the
+run whatever the outcome.
+
+A clean run is therefore quiet. A zero histogram for every frame says the same
+thing as the single zero histogram at the end, but costs flash writes and
+formatting time on a payload whose job is to load the console. The final
+histogram is the evidence that the whole run verified clean; the per-frame
+copies are not.
+
+`log_every=N` (default 1) samples the per-iteration record group: every Nth
+iteration is written, and the final iteration is always written whatever `N`
+is, so the tail is never empty. Ticks, bad offsets and histograms are not
+sampled. The summary line records `sampled=1/N` so a reader knows the interval
+without opening the config.
+
+Measured clean-run cost, using the #53 frame run's 92,509 frames/h and the VRAM
+result's 14,419 dispatches in 10 minutes (about 86,514/h). Fixed setup records
+add about 2 KB per run.
+
+| payload | records per iteration | bytes/h at `log_every=1` | bytes/h sampled | profile |
+|---|---|---|---|---|
+| `vram-frame-soak` | submit + dispatch + frame (about 238 B) | about 22 MB | about 0.37 MB at `log_every=60` | 1-hour frame profiles; the 10-minute profile uses 10 and is about 0.37 MB total |
+| `vram-pattern` | submit + dispatch (about 147 B) | about 13 MB | about 0.22 MB at `log_every=60`; about 0.37 MB total for the 8-hour run at 300 | 1-hour and 8-hour VRAM profiles |
+
+The one-hour frame soak that prompted #53 wrote 105,686,172 bytes. With this
+layout a clean one-hour run at `log_every=60` is about 0.37 MB, and the
+10-minute clean acceptance run at `log_every=10` is about 0.37 MB, below 1 MB.
+A mismatch still writes its first eight bad offsets plus one 16-bucket histogram
+at that iteration, so sampling reduces routine bookkeeping, never the failure
+detail.
+
 ### Run identity and log mode
 
 The log is append-only by default, so one file can hold several runs. To keep a

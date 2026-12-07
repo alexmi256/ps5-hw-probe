@@ -309,6 +309,83 @@ static void test_result_without_open(const char *path)
           "probe_result without probe_open must return 1");
 }
 
+/* ---- log budget ---- */
+
+static void test_log_iteration_sampling(void)
+{
+    uint64_t i;
+    const uint64_t last = 10u;
+    const unsigned every = 4u;
+
+    /* log_every=1 is the default: every iteration is written. */
+    for (i = 0; i <= last; i++) {
+        CHECK(probe_log_iteration(i, 1u, 0) == 1,
+              "iteration %llu was sampled away at log_every=1",
+              (unsigned long long)i);
+    }
+
+    /* Every fourth 0-based iteration, plus the last even when it does not
+     * fall on the interval. */
+    for (i = 0; i <= last; i++) {
+        const int want = ((i % every) == 0u) || i == last;
+
+        CHECK(probe_log_iteration(i, every, i == last) == want,
+              "iteration %llu logged=%d, want %d at log_every=%u",
+              (unsigned long long)i,
+              probe_log_iteration(i, every, i == last), want, every);
+    }
+
+    /* The last iteration is never sampled away, whatever the interval. */
+    CHECK(probe_log_iteration(9u, 1000000u, 1) == 1,
+          "the last iteration was sampled away by a large log_every");
+    /* A zero interval means every iteration, not none. */
+    CHECK(probe_log_iteration(3u, 0u, 0) == 1,
+          "log_every=0 suppressed an iteration instead of logging every one");
+}
+
+static void test_log_histogram_policy(void)
+{
+    size_t histograms = 0;
+    unsigned i;
+
+    /* A clean run verifies every iteration but writes only the final
+     * histogram. */
+    for (i = 0; i < 10u; i++) {
+        const int last = i == 9u;
+
+        if (probe_log_histogram(1, 0u, last)) {
+            histograms++;
+        }
+    }
+    CHECK(histograms == 1u,
+          "a clean frame run wrote %zu histograms, want exactly 1",
+          histograms);
+
+    /* A mismatching non-final frame writes one. */
+    CHECK(probe_log_histogram(1, 3u, 0) == 1,
+          "a mismatching frame did not emit a histogram");
+
+    /* A mismatching final frame writes exactly one, not one for the mismatch
+     * plus another for the end of the run. */
+    histograms = 0;
+    for (i = 0; i < 10u; i++) {
+        const int last = i == 9u;
+        const size_t mismatches = last ? 7u : 0u;
+
+        if (probe_log_histogram(1, mismatches, last)) {
+            histograms++;
+        }
+    }
+    CHECK(histograms == 1u,
+          "a mismatching final frame wrote %zu histograms, want exactly 1",
+          histograms);
+
+    /* An iteration that was not verified never writes one, whatever the
+     * mismatch count says. */
+    CHECK(probe_log_histogram(0, 5u, 0) == 0,
+          "an unverified iteration emitted a histogram");
+}
+
 int main(void)
 {
     char tmpl[] = "/tmp/probe-test-XXXXXX";
@@ -328,6 +405,8 @@ int main(void)
     test_truncate_keeps_run_marker(tmpl);
     test_truncate_drops_stale_marker(tmpl);
     test_result_without_open(tmpl);
+    test_log_iteration_sampling();
+    test_log_histogram_policy();
 
     unlink(tmpl);
 
@@ -335,6 +414,6 @@ int main(void)
         fprintf(stderr, "%d check(s) failed\n", failures);
         return 1;
     }
-    printf("probe: output channel + path + append/truncate OK\n");
+    printf("probe: output channel + path + append/truncate + log budget OK\n");
     return 0;
 }

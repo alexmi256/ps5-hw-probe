@@ -192,6 +192,17 @@ static unsigned clamp_present(unsigned long long v)
                                              : (unsigned)v;
 }
 
+static unsigned clamp_log_every(unsigned long long v)
+{
+    if (v < VRAM_FRAME_CONFIG_LOG_EVERY_MIN) {
+        return VRAM_FRAME_CONFIG_LOG_EVERY_MIN;
+    }
+    if (v > VRAM_FRAME_CONFIG_LOG_EVERY_MAX) {
+        return VRAM_FRAME_CONFIG_LOG_EVERY_MAX;
+    }
+    return (unsigned)v;
+}
+
 static int parse_kernel(const char *s, const char *end, vram_kernel *out)
 {
     if (key_matches(s, end, "fill")) {
@@ -235,6 +246,7 @@ void vram_frame_config_init(vram_frame_config *cfg)
     cfg->burn_iters = VRAM_FRAME_CONFIG_DEFAULT_BURN_ITERS;
     cfg->queue_depth = VRAM_FRAME_CONFIG_DEFAULT_QUEUE_DEPTH;
     cfg->present = VRAM_FRAME_CONFIG_DEFAULT_PRESENT;
+    cfg->log_every = VRAM_FRAME_CONFIG_DEFAULT_LOG_EVERY;
     cfg->log_mode = VRAM_FRAME_CONFIG_DEFAULT_LOG_MODE;
 }
 
@@ -358,6 +370,13 @@ int vram_frame_config_parse_line(vram_frame_config *cfg, const char *line,
             return -1;
         }
         cfg->present = clamp_present(v);
+        return 0;
+    }
+    if (key_matches(p, key_end, "log_every")) {
+        if (parse_unsigned(val, val_end, &v) != 0) {
+            return -1;
+        }
+        cfg->log_every = clamp_log_every(v);
         return 0;
     }
     if (key_matches(p, key_end, "log_mode")) {
