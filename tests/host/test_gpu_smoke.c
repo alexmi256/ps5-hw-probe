@@ -38,6 +38,95 @@ static void test_defaults(void)
     CHECK(cfg.iterations == 1u, "default iterations %u, want 1", cfg.iterations);
     CHECK(cfg.value_seed == 24242ull, "default value_seed %llu, want 24242",
           (unsigned long long)cfg.value_seed);
+    CHECK(cfg.strategy == GPU_STRATEGY_PLAIN,
+          "default strategy %d, want plain (%d)", (int)cfg.strategy,
+          (int)GPU_STRATEGY_PLAIN);
+    CHECK(cfg.submit_mode == 0, "default submit_mode %d, want 0",
+          cfg.submit_mode);
+}
+
+static void test_strategy_selection(void)
+{
+    static const struct {
+        const char *line;
+        gpu_strategy want;
+    } cases[] = {
+        {"strategy=plain", GPU_STRATEGY_PLAIN},
+        {"strategy=wait_clear", GPU_STRATEGY_WAIT_CLEAR},
+        {"strategy=reset", GPU_STRATEGY_RESET},
+        {"strategy=set_mode", GPU_STRATEGY_SET_MODE},
+        {"strategy=multi", GPU_STRATEGY_MULTI},
+    };
+    static const char *invalid[] = {
+        "strategy=",
+        "strategy=wait-clear",
+        "strategy=PLAIN",
+        "strategy=unknown",
+        "strategy=wait_clear x",
+    };
+    gpu_config cfg;
+    size_t i;
+
+    for (i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        gpu_config_init(&cfg);
+        CHECK(gpu_config_parse_line(&cfg, cases[i].line,
+                                    strlen(cases[i].line)) == 0,
+              "%s rejected", cases[i].line);
+        CHECK(cfg.strategy == cases[i].want,
+              "%s selected %d, want %d", cases[i].line, (int)cfg.strategy,
+              (int)cases[i].want);
+    }
+
+    for (i = 0; i < sizeof invalid / sizeof invalid[0]; i++) {
+        gpu_config_init(&cfg);
+        CHECK(gpu_config_parse_line(&cfg, invalid[i], strlen(invalid[i])) == -1,
+              "invalid strategy '%s' should be rejected", invalid[i]);
+        CHECK(cfg.strategy == GPU_STRATEGY_PLAIN,
+              "invalid strategy '%s' changed the selection to %d", invalid[i],
+              (int)cfg.strategy);
+    }
+}
+
+static void test_submit_mode_clamped(void)
+{
+    gpu_config cfg;
+
+    gpu_config_init(&cfg);
+    CHECK(gpu_config_parse_line(&cfg, "submit_mode=7",
+                                strlen("submit_mode=7")) == 0,
+          "submit_mode=7 rejected");
+    CHECK(cfg.submit_mode == 7, "submit_mode %d, want 7", cfg.submit_mode);
+
+    gpu_config_init(&cfg);
+    CHECK(gpu_config_parse_line(&cfg, "submit_mode=2147483647",
+                                strlen("submit_mode=2147483647")) == 0,
+          "submit_mode max rejected");
+    CHECK(cfg.submit_mode == GPU_CONFIG_SUBMIT_MODE_MAX,
+          "submit_mode max got %d, want %d", cfg.submit_mode,
+          GPU_CONFIG_SUBMIT_MODE_MAX);
+
+    gpu_config_init(&cfg);
+    CHECK(gpu_config_parse_line(&cfg, "submit_mode=2147483648",
+                                strlen("submit_mode=2147483648")) == 0,
+          "submit_mode over max rejected");
+    CHECK(cfg.submit_mode == GPU_CONFIG_SUBMIT_MODE_MAX,
+          "submit_mode over max got %d, want clamp %d", cfg.submit_mode,
+          GPU_CONFIG_SUBMIT_MODE_MAX);
+
+    gpu_config_init(&cfg);
+    CHECK(gpu_config_parse_line(&cfg, "submit_mode=999999999999",
+                                strlen("submit_mode=999999999999")) == 0,
+          "submit_mode huge rejected");
+    CHECK(cfg.submit_mode == GPU_CONFIG_SUBMIT_MODE_MAX,
+          "submit_mode huge got %d, want clamp %d", cfg.submit_mode,
+          GPU_CONFIG_SUBMIT_MODE_MAX);
+
+    gpu_config_init(&cfg);
+    CHECK(gpu_config_parse_line(&cfg, "submit_mode=-1",
+                                strlen("submit_mode=-1")) == -1,
+          "negative submit_mode should be rejected");
+    CHECK(cfg.submit_mode == 0, "rejected submit_mode changed the value to %d",
+          cfg.submit_mode);
 }
 
 static void test_full_file(void)
@@ -54,12 +143,21 @@ static void test_full_file(void)
     CHECK(gpu_config_parse_line(&cfg, "value_seed=999",
                                 strlen("value_seed=999")) == 0,
           "value_seed=999 rejected");
+    CHECK(gpu_config_parse_line(&cfg, "strategy=multi",
+                                strlen("strategy=multi")) == 0,
+          "strategy=multi rejected");
+    CHECK(gpu_config_parse_line(&cfg, "submit_mode=3",
+                                strlen("submit_mode=3")) == 0,
+          "submit_mode=3 rejected");
 
     CHECK(cfg.fence_timeout_ms == 5000u, "fence_timeout_ms %u, want 5000",
           cfg.fence_timeout_ms);
     CHECK(cfg.iterations == 4u, "iterations %u, want 4", cfg.iterations);
     CHECK(cfg.value_seed == 999ull, "value_seed %llu, want 999",
           (unsigned long long)cfg.value_seed);
+    CHECK(cfg.strategy == GPU_STRATEGY_MULTI, "strategy %d, want multi",
+          (int)cfg.strategy);
+    CHECK(cfg.submit_mode == 3, "submit_mode %d, want 3", cfg.submit_mode);
 }
 
 static void test_partial_file(void)
@@ -76,6 +174,10 @@ static void test_partial_file(void)
           cfg.fence_timeout_ms);
     CHECK(cfg.value_seed == 24242ull, "value_seed changed to %llu, want default",
           (unsigned long long)cfg.value_seed);
+    CHECK(cfg.strategy == GPU_STRATEGY_PLAIN,
+          "strategy changed to %d, want default plain", (int)cfg.strategy);
+    CHECK(cfg.submit_mode == 0, "submit_mode changed to %d, want default 0",
+          cfg.submit_mode);
 }
 
 static void test_comments_and_whitespace(void)
@@ -120,6 +222,11 @@ static void test_garbage_rejected(void)
         "value_seed=",
         "value_seed=12x3",
         "value_seed=18446744073709551616", /* overflows uint64_t */
+        "strategy=bogus",
+        "strategy=",
+        "submit_mode=abc",
+        "submit_mode=",
+        "submit_mode=-1",
     };
     gpu_config cfg;
     size_t i;
@@ -137,6 +244,10 @@ static void test_garbage_rejected(void)
           cfg.iterations);
     CHECK(cfg.value_seed == 24242ull, "garbage changed value_seed to %llu",
           (unsigned long long)cfg.value_seed);
+    CHECK(cfg.strategy == GPU_STRATEGY_PLAIN,
+          "garbage changed strategy to %d", (int)cfg.strategy);
+    CHECK(cfg.submit_mode == 0, "garbage changed submit_mode to %d",
+          cfg.submit_mode);
 }
 
 static void test_out_of_range_clamped(void)
@@ -193,7 +304,8 @@ static void test_load_missing_file(void)
           "missing file should load as defaults");
     CHECK(rejected == 0u, "missing file reported %zu rejected lines", rejected);
     CHECK(cfg.fence_timeout_ms == 3000u && cfg.iterations == 1u &&
-          cfg.value_seed == 24242ull,
+          cfg.value_seed == 24242ull &&
+          cfg.strategy == GPU_STRATEGY_PLAIN && cfg.submit_mode == 0,
           "missing file changed a default");
 }
 
@@ -206,6 +318,8 @@ static void test_load_file(void)
         "fence_timeout_ms = 7500   \n"
         "iterations=7\n"
         "value_seed=4242\r\n"
+        "strategy=reset\n"
+        "submit_mode=9\n"
         "iterations=bogus\n";
     int fd = mkstemp(tmpl);
     FILE *f;
@@ -235,6 +349,9 @@ static void test_load_file(void)
     CHECK(cfg.iterations == 7u, "iterations %u, want 7", cfg.iterations);
     CHECK(cfg.value_seed == 4242ull, "value_seed %llu, want 4242",
           (unsigned long long)cfg.value_seed);
+    CHECK(cfg.strategy == GPU_STRATEGY_RESET, "strategy %d, want reset",
+          (int)cfg.strategy);
+    CHECK(cfg.submit_mode == 9, "submit_mode %d, want 9", cfg.submit_mode);
 
     unlink(tmpl);
 }
@@ -242,6 +359,8 @@ static void test_load_file(void)
 int main(void)
 {
     test_defaults();
+    test_strategy_selection();
+    test_submit_mode_clamped();
     test_full_file();
     test_partial_file();
     test_comments_and_whitespace();

@@ -26,6 +26,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "../../common/gpu-strategy.h"
 #include "../../common/gpu.h"
 #include "../../common/probe.h"
 
@@ -240,6 +241,366 @@ static void test_round_without_suspend_skips(void)
           "complete entry points must have no skip reason");
 }
 
+/* ---- inter-submission strategies --------------------------------------- */
+
+/*
+ * A fake strategy driver that records the order of every call:
+ *   S submit (SubmitDcb)   A multi submit (AgrSubmitMultiDcbs)
+ *   P suspend point        W wait-clear poll       R reset
+ *   M set submit mode      F fence
+ * Each fake also records the value/arguments it saw, so the test pins not just
+ * the order but that multi receives the same descriptor SubmitDcb would.
+ */
+typedef struct {
+    char calls[32];
+    size_t count;
+    int submit_rc;
+    int suspend_rc;
+    int fence_ok;
+    int reset_rc;
+    int mode_rc;
+    int mode_seen;
+    int in_flight_remaining;
+    int multi_count;
+    void *multi_words;
+    uint32_t multi_dwords;
+} fake_strategy;
+
+static fake_strategy *g_sfake;
+
+static void s_log(char call)
+{
+    if (g_sfake->count + 1u < sizeof g_sfake->calls) {
+        g_sfake->calls[g_sfake->count++] = call;
+        g_sfake->calls[g_sfake->count] = '\0';
+    }
+}
+
+static void s_init(fake_strategy *d, int submit_rc, int suspend_rc,
+                   int fence_ok)
+{
+    memset(d, 0, sizeof *d);
+    d->submit_rc = submit_rc;
+    d->suspend_rc = suspend_rc;
+    d->fence_ok = fence_ok;
+    g_sfake = d;
+}
+
+static int s_submit(gpu_submission *desc)
+{
+    (void)desc;
+    s_log('S');
+    return g_sfake->submit_rc;
+}
+
+static int s_suspend(void)
+{
+    s_log('P');
+    return g_sfake->suspend_rc;
+}
+
+static int s_fence(void *ctx)
+{
+    (void)ctx;
+    s_log('F');
+    return g_sfake->fence_ok;
+}
+
+static int s_reset(void)
+{
+    s_log('R');
+    return g_sfake->reset_rc;
+}
+
+static int s_set_mode(int mode)
+{
+    s_log('M');
+    g_sfake->mode_seen = mode;
+    return g_sfake->mode_rc;
+}
+
+static int s_in_flight(void)
+{
+    s_log('W');
+    if (g_sfake->in_flight_remaining > 0) {
+        g_sfake->in_flight_remaining--;
+        return 1;
+    }
+    return 0;
+}
+
+static int s_multi(void *addresses, void *sizes, int count)
+{
+    uint32_t *const *addrs = addresses;
+    const uint32_t *dwords = sizes;
+
+    s_log('A');
+    g_sfake->multi_count = count;
+    g_sfake->multi_words = addrs[0];
+    g_sfake->multi_dwords = dwords[0];
+    return 0;
+}
+
+static void strategy_setup(fake_strategy *d, gpu_entry_points *ep,
+                           gpu_strategy_ops *ops)
+{
+    s_init(d, 0, 0, 1);
+    memset(ep, 0, sizeof *ep);
+    memset(ops, 0, sizeof *ops);
+    ep->submit = s_submit;
+    ep->suspend = s_suspend;
+}
+
+static void test_strategy_names(void)
+{
+    gpu_strategy s = GPU_STRATEGY_COUNT;
+
+    CHECK(strcmp(gpu_strategy_name(GPU_STRATEGY_PLAIN), "plain") == 0,
+          "plain name mismatch");
+    CHECK(strcmp(gpu_strategy_name(GPU_STRATEGY_WAIT_CLEAR), "wait_clear") == 0,
+          "wait_clear name mismatch");
+    CHECK(strcmp(gpu_strategy_name(GPU_STRATEGY_RESET), "reset") == 0,
+          "reset name mismatch");
+    CHECK(strcmp(gpu_strategy_name(GPU_STRATEGY_SET_MODE), "set_mode") == 0,
+          "set_mode name mismatch");
+    CHECK(strcmp(gpu_strategy_name(GPU_STRATEGY_MULTI), "multi") == 0,
+          "multi name mismatch");
+    CHECK(gpu_strategy_parse("multi", 5, &s) == 0 &&
+              s == GPU_STRATEGY_MULTI,
+          "parse multi failed");
+    CHECK(gpu_strategy_parse("", 0, &s) == -1, "empty strategy must fail");
+    CHECK(gpu_strategy_parse("Multi", 5, &s) == -1,
+          "strategy names are case-sensitive");
+}
+
+static void test_strategy_plain_order(void)
+{
+    fake_strategy d;
+    gpu_entry_points ep;
+    gpu_strategy_ops ops;
+    gpu_submission desc;
+    gpu_strategy_result r;
+
+    strategy_setup(&d, &ep, &ops);
+    memset(&desc, 0, sizeof desc);
+
+    CHECK(gpu_strategy_round(&ep, &ops, GPU_STRATEGY_PLAIN, 0, 50, &desc,
+                             s_fence, &d, &r) == GPU_STRATEGY_FENCED,
+          "plain round did not fence");
+    CHECK(strcmp(d.calls, "SPF") == 0,
+          "plain order '%s', want submit, suspend, fence", d.calls);
+    CHECK(strcmp(r.api, "sceAgcDriverSubmitDcb") == 0,
+          "plain api '%s', want sceAgcDriverSubmitDcb", r.api);
+    CHECK(r.submit_rc == 0 && r.suspend_rc == 0 && r.extra_rc == 0,
+          "plain rcs submit=%d suspend=%d extra=%d, want 0/0/0",
+          r.submit_rc, r.suspend_rc, r.extra_rc);
+}
+
+static void test_strategy_submit_error_no_suspend(void)
+{
+    fake_strategy d;
+    gpu_entry_points ep;
+    gpu_strategy_ops ops;
+    gpu_submission desc;
+    gpu_strategy_result r;
+
+    strategy_setup(&d, &ep, &ops);
+    d.submit_rc = 7;
+    memset(&desc, 0, sizeof desc);
+
+    CHECK(gpu_strategy_round(&ep, &ops, GPU_STRATEGY_PLAIN, 0, 50, &desc,
+                             s_fence, &d, &r) == GPU_STRATEGY_SUBMIT_ERROR,
+          "submit error status mismatch");
+    CHECK(strcmp(d.calls, "S") == 0,
+          "submit error order '%s', want submit only", d.calls);
+    CHECK(r.submit_rc == 7 && r.suspend_rc == 0,
+          "submit error rcs submit=%d suspend=%d, want 7/0", r.submit_rc,
+          r.suspend_rc);
+}
+
+static void test_strategy_wait_clear_order(void)
+{
+    fake_strategy d;
+    gpu_entry_points ep;
+    gpu_strategy_ops ops;
+    gpu_submission desc;
+    gpu_strategy_result r;
+
+    strategy_setup(&d, &ep, &ops);
+    ops.is_suspend_point_in_flight = s_in_flight;
+    d.in_flight_remaining = 2; /* two polls report in flight, third clears */
+    memset(&desc, 0, sizeof desc);
+
+    CHECK(gpu_strategy_round(&ep, &ops, GPU_STRATEGY_WAIT_CLEAR, 0, 50, &desc,
+                             s_fence, &d, &r) == GPU_STRATEGY_FENCED,
+          "wait_clear round did not fence");
+    CHECK(strcmp(d.calls, "SPWWWF") == 0,
+          "wait_clear order '%s', want submit,suspend,3 polls,fence", d.calls);
+    CHECK(r.extra_rc == 0, "wait_clear extra rc %d, want 0", r.extra_rc);
+}
+
+static void test_strategy_wait_clear_timeout(void)
+{
+    fake_strategy d;
+    gpu_entry_points ep;
+    gpu_strategy_ops ops;
+    gpu_submission desc;
+    gpu_strategy_result r;
+
+    strategy_setup(&d, &ep, &ops);
+    ops.is_suspend_point_in_flight = s_in_flight;
+    d.in_flight_remaining = 100000; /* never clears */
+    memset(&desc, 0, sizeof desc);
+
+    CHECK(gpu_strategy_round(&ep, &ops, GPU_STRATEGY_WAIT_CLEAR, 0, 1, &desc,
+                             s_fence, &d, &r) == GPU_STRATEGY_WAIT_TIMEOUT,
+          "wait_clear never clearing must time out");
+    CHECK(strncmp(d.calls, "SPW", 3) == 0,
+          "wait_clear timeout order '%s', want submit,suspend,poll", d.calls);
+    CHECK(strchr(d.calls, 'F') == NULL,
+          "wait_clear timeout must not fence: '%s'", d.calls);
+    CHECK(r.extra_rc == 1, "wait_clear timeout extra rc %d, want 1",
+          r.extra_rc);
+}
+
+static void test_strategy_reset_between_iterations(void)
+{
+    fake_strategy d;
+    gpu_entry_points ep;
+    gpu_strategy_ops ops;
+    gpu_submission desc;
+    gpu_strategy_result r;
+
+    strategy_setup(&d, &ep, &ops);
+    ops.reset_gc = s_reset;
+    memset(&desc, 0, sizeof desc);
+
+    CHECK(gpu_strategy_round(&ep, &ops, GPU_STRATEGY_RESET, 0, 50, &desc,
+                             s_fence, &d, &r) == GPU_STRATEGY_FENCED,
+          "reset iteration 0 did not fence");
+    CHECK(strcmp(d.calls, "SPF") == 0,
+          "reset iteration 0 order '%s', want no reset", d.calls);
+
+    s_init(&d, 0, 0, 1);
+    d.reset_rc = 9;
+    CHECK(gpu_strategy_round(&ep, &ops, GPU_STRATEGY_RESET, 1, 50, &desc,
+                             s_fence, &d, &r) == GPU_STRATEGY_FENCED,
+          "reset iteration 1 did not fence");
+    CHECK(strcmp(d.calls, "RSPF") == 0,
+          "reset iteration 1 order '%s', want reset,submit,suspend,fence",
+          d.calls);
+    CHECK(r.extra_rc == 9, "reset extra rc %d, want 9", r.extra_rc);
+}
+
+static void test_strategy_set_mode_before_loop(void)
+{
+    fake_strategy d;
+    gpu_entry_points ep;
+    gpu_strategy_ops ops;
+    gpu_submission desc;
+    gpu_strategy_result r;
+    int rc = -1;
+
+    strategy_setup(&d, &ep, &ops);
+    ops.set_submit_mode = s_set_mode;
+    memset(&desc, 0, sizeof desc);
+
+    CHECK(gpu_strategy_begin(&ops, GPU_STRATEGY_SET_MODE, 42, &rc) == 0,
+          "set_mode begin failed");
+    CHECK(strcmp(d.calls, "M") == 0, "set_mode begin order '%s', want M",
+          d.calls);
+    CHECK(d.mode_seen == 42, "set_mode saw %d, want 42", d.mode_seen);
+    CHECK(rc == 0, "set_mode begin rc %d, want 0", rc);
+
+    CHECK(gpu_strategy_round(&ep, &ops, GPU_STRATEGY_SET_MODE, 0, 50, &desc,
+                             s_fence, &d, &r) == GPU_STRATEGY_FENCED,
+          "set_mode round did not fence");
+    CHECK(strcmp(d.calls, "MSPF") == 0,
+          "set_mode order '%s', want mode set once before submit", d.calls);
+
+    /* begin() is a no-op for every other strategy. */
+    s_init(&d, 0, 0, 1);
+    CHECK(gpu_strategy_begin(&ops, GPU_STRATEGY_PLAIN, 42, &rc) == 0,
+          "plain begin failed");
+    CHECK(d.calls[0] == '\0', "plain begin called something: '%s'", d.calls);
+}
+
+static void test_strategy_multi_after_first(void)
+{
+    fake_strategy d;
+    gpu_entry_points ep;
+    gpu_strategy_ops ops;
+    gpu_submission desc;
+    gpu_strategy_result r;
+    uint32_t words[2] = {0x11111111u, 0x22222222u};
+
+    strategy_setup(&d, &ep, &ops);
+    ops.agr_submit_multi_dcbs = s_multi;
+    memset(&desc, 0, sizeof desc);
+    desc.words = words;
+    desc.count = 2;
+
+    CHECK(gpu_strategy_round(&ep, &ops, GPU_STRATEGY_MULTI, 0, 50, &desc,
+                             s_fence, &d, &r) == GPU_STRATEGY_FENCED,
+          "multi iteration 0 did not fence");
+    CHECK(strcmp(d.calls, "SPF") == 0,
+          "multi iteration 0 order '%s', want SubmitDcb", d.calls);
+    CHECK(strcmp(r.api, "sceAgcDriverSubmitDcb") == 0,
+          "multi iteration 0 api '%s', want SubmitDcb", r.api);
+
+    s_init(&d, 0, 0, 1);
+    CHECK(gpu_strategy_round(&ep, &ops, GPU_STRATEGY_MULTI, 1, 50, &desc,
+                             s_fence, &d, &r) == GPU_STRATEGY_FENCED,
+          "multi iteration 1 did not fence");
+    CHECK(strcmp(d.calls, "APF") == 0,
+          "multi iteration 1 order '%s', want multi,suspend,fence", d.calls);
+    CHECK(strcmp(r.api, "sceAgcDriverAgrSubmitMultiDcbs") == 0,
+          "multi iteration 1 api '%s', want AgrSubmitMultiDcbs", r.api);
+    CHECK(d.multi_count == 1 && d.multi_words == words && d.multi_dwords == 2,
+          "multi args count=%d words=%p dwords=%u, want 1/%p/2", d.multi_count,
+          d.multi_words, d.multi_dwords, (void *)words);
+}
+
+static void test_strategy_missing_symbols_skip(void)
+{
+    static const gpu_strategy need_symbol[] = {
+        GPU_STRATEGY_WAIT_CLEAR,
+        GPU_STRATEGY_RESET,
+        GPU_STRATEGY_SET_MODE,
+        GPU_STRATEGY_MULTI,
+    };
+    fake_strategy d;
+    gpu_entry_points ep;
+    gpu_strategy_ops ops;
+    gpu_submission desc;
+    gpu_strategy_result r;
+    size_t i;
+    int rc = 7;
+
+    strategy_setup(&d, &ep, &ops);
+    memset(&desc, 0, sizeof desc);
+
+    CHECK(gpu_strategy_unavailable(&ops, GPU_STRATEGY_PLAIN) == NULL,
+          "plain must not need an optional symbol");
+    for (i = 0; i < sizeof need_symbol / sizeof need_symbol[0]; i++) {
+        const char *reason = gpu_strategy_unavailable(&ops, need_symbol[i]);
+
+        CHECK(reason != NULL && strcmp(reason, "strategy unavailable") == 0,
+              "strategy %d reason '%s', want 'strategy unavailable'",
+              (int)need_symbol[i], reason != NULL ? reason : "(null)");
+    }
+
+    CHECK(gpu_strategy_round(&ep, &ops, GPU_STRATEGY_WAIT_CLEAR, 0, 50,
+                             &desc, s_fence, &d, &r) ==
+              GPU_STRATEGY_UNAVAILABLE,
+          "wait_clear without its symbol must be unavailable");
+    CHECK(d.calls[0] == '\0', "unavailable strategy called '%s'", d.calls);
+
+    CHECK(gpu_strategy_begin(&ops, GPU_STRATEGY_SET_MODE, 1, &rc) == -1,
+          "set_mode begin must fail without its symbol");
+    CHECK(rc == 0, "failed begin rc %d, want 0 (nothing was called)", rc);
+}
+
 /* ---- entry-point resolution -------------------------------------------- */
 
 static int file_contains(const char *path, const char *needle)
@@ -262,6 +623,7 @@ static void test_resolve_records_missing(void)
     static const char *log = "/tmp/ps5-hw-probe-gpu-resolve-test.log";
     void *self;
     gpu_entry_points ep;
+    gpu_strategy_ops sops;
 
     (void)unlink(log);
     probe_set_path(log);
@@ -278,12 +640,36 @@ static void test_resolve_records_missing(void)
     CHECK(ep.init == NULL && ep.submit == NULL && ep.suspend == NULL,
           "entry points must all be NULL without AGC symbols");
 
+    CHECK(gpu_strategy_resolve(self, self, &sops) == 0,
+          "strategy resolve must record misses, not fail");
+    CHECK(sops.is_suspend_point_in_flight == NULL &&
+              sops.reset_gc == NULL && sops.set_submit_mode == NULL &&
+              sops.agr_submit_multi_dcbs == NULL,
+          "strategy function pointers must be NULL without AGC symbols");
+    CHECK(gpu_strategy_unavailable(&sops, GPU_STRATEGY_WAIT_CLEAR) != NULL &&
+              gpu_strategy_unavailable(&sops, GPU_STRATEGY_RESET) != NULL &&
+              gpu_strategy_unavailable(&sops, GPU_STRATEGY_SET_MODE) != NULL &&
+              gpu_strategy_unavailable(&sops, GPU_STRATEGY_MULTI) != NULL,
+          "every optional strategy must be unavailable without its symbol");
+
     CHECK(file_contains(log, "dlsym=sceAgcInit result=missing"),
           "log missing dlsym=sceAgcInit result=missing");
     CHECK(file_contains(log, "dlsym=sceAgcDriverSubmitDcb result=missing"),
           "log missing dlsym=sceAgcDriverSubmitDcb result=missing");
     CHECK(file_contains(log, "dlsym=sceAgcSuspendPoint result=missing"),
           "log missing dlsym=sceAgcSuspendPoint result=missing");
+    CHECK(file_contains(log,
+                        "dlsym=sceAgcDriverIsSuspendPointInFlight result=missing"),
+          "log missing IsSuspendPointInFlight lookup");
+    CHECK(file_contains(log, "dlsym=sceAgcDriverResetGc result=missing"),
+          "log missing ResetGc lookup");
+    CHECK(file_contains(log, "dlsym=sceAgcSetSubmitMode result=missing"),
+          "log missing SetSubmitMode lookup");
+    CHECK(file_contains(log,
+                        "dlsym=sceAgcDriverAgrSubmitMultiDcbs result=missing"),
+          "log missing AgrSubmitMultiDcbs lookup");
+
+    CHECK(probe_result(0, NULL) == 0, "cannot close probe log %s", log);
 }
 
 /* ---- ladder ------------------------------------------------------------ */
@@ -412,6 +798,15 @@ int main(void)
     test_round_suspend_error_still_fences();
     test_round_fence_timeout();
     test_round_without_suspend_skips();
+    test_strategy_names();
+    test_strategy_plain_order();
+    test_strategy_submit_error_no_suspend();
+    test_strategy_wait_clear_order();
+    test_strategy_wait_clear_timeout();
+    test_strategy_reset_between_iterations();
+    test_strategy_set_mode_before_loop();
+    test_strategy_multi_after_first();
+    test_strategy_missing_symbols_skip();
     test_resolve_records_missing();
     test_ladder_typical();
     test_ladder_floor();
@@ -427,6 +822,6 @@ int main(void)
         fprintf(stderr, "%d check(s) failed\n", failures);
         return 1;
     }
-    printf("gpu: submit/suspend round + ladder + busy marker OK\n");
+    printf("gpu: submit/suspend round + strategies + ladder + busy marker OK\n");
     return 0;
 }

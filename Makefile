@@ -45,9 +45,9 @@ out/test_ram_soak: tests/host/test_ram_soak.c payloads/ram-soak/src/soak.c paylo
 	@mkdir -p out
 	$(HOST_CC) $(HOST_CFLAGS) -o $@ tests/host/test_ram_soak.c payloads/ram-soak/src/soak.c payloads/ram-soak/src/config.c common/patterns.c
 
-out/test_gpu_smoke: tests/host/test_gpu_smoke.c payloads/gpu-smoke/src/config.c payloads/gpu-smoke/src/config.h
+out/test_gpu_smoke: tests/host/test_gpu_smoke.c payloads/gpu-smoke/src/config.c payloads/gpu-smoke/src/config.h common/gpu-strategy.c common/gpu-strategy.h common/gpu.h common/probe.c common/probe.h
 	@mkdir -p out
-	$(HOST_CC) $(HOST_CFLAGS) -o $@ tests/host/test_gpu_smoke.c payloads/gpu-smoke/src/config.c
+	$(HOST_CC) $(HOST_CFLAGS) -o $@ tests/host/test_gpu_smoke.c payloads/gpu-smoke/src/config.c common/gpu-strategy.c common/probe.c -ldl
 
 out/test_vram_pattern: tests/host/test_vram_pattern.c payloads/vram-pattern/src/vram.c payloads/vram-pattern/src/vram.h payloads/vram-pattern/src/config.c payloads/vram-pattern/src/config.h common/patterns.c common/patterns.h
 	@mkdir -p out
@@ -57,9 +57,9 @@ out/test_gpu_soak: tests/host/test_gpu_soak.c payloads/gpu-soak/src/config.c pay
 	@mkdir -p out
 	$(HOST_CC) $(HOST_CFLAGS) -o $@ tests/host/test_gpu_soak.c payloads/gpu-soak/src/config.c payloads/gpu-soak/src/soak.c
 
-out/test_gpu: tests/host/test_gpu.c common/gpu.c common/gpu.h common/probe.c common/probe.h
+out/test_gpu: tests/host/test_gpu.c common/gpu.c common/gpu.h common/gpu-strategy.c common/gpu-strategy.h common/probe.c common/probe.h
 	@mkdir -p out
-	$(HOST_CC) $(HOST_CFLAGS) -o $@ tests/host/test_gpu.c common/gpu.c common/probe.c -ldl
+	$(HOST_CC) $(HOST_CFLAGS) -o $@ tests/host/test_gpu.c common/gpu.c common/gpu-strategy.c common/probe.c -ldl
 
 out/test_watchdog: tests/host/test_watchdog.c common/gpu-lifecycle.c common/gpu-lifecycle.h common/gpu.c common/gpu.h common/probe.c common/probe.h
 	@mkdir -p out

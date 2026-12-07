@@ -19,8 +19,8 @@ endif
 include $(PS5_PAYLOAD_SDK)/toolchain/prospero.mk
 
 ELF := gpu-smoke.elf
-SRC := src/main.c src/config.c ../../common/probe.c ../../common/patterns.c ../../common/gpu.c
-HDR := src/config.h ../../common/probe.h ../../common/patterns.h ../../common/gpu.h
+SRC := src/main.c src/config.c ../../common/probe.c ../../common/patterns.c ../../common/gpu.c ../../common/gpu-strategy.c
+HDR := src/config.h ../../common/probe.h ../../common/patterns.h ../../common/gpu.h ../../common/gpu-strategy.h
 
 CFLAGS := -Wall -Wextra -Werror -O2
 
