@@ -18,6 +18,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "../../../common/probe.h"
 #include "soak.h" /* for soak_mode */
 
 /* Clamp bounds. A value outside these is pulled back to the boundary. */
@@ -35,12 +36,22 @@
 #define SOAK_CONFIG_DEFAULT_SEED 24242ull
 #define SOAK_CONFIG_DEFAULT_TICK_S 1u
 
+/*
+ * log_mode defaults to append, preserving the #31 decision: a hang keeps the
+ * records produced so far and a rerun does not destroy the previous evidence.
+ * tools/burn-in.sh writes log_mode=truncate into the effective config so a
+ * long run starts from a clean file; truncate is applied once at open and the
+ * runner's run= marker is retained.
+ */
+#define SOAK_CONFIG_DEFAULT_LOG_MODE PROBE_LOG_MODE_APPEND
+
 typedef struct {
     size_t size_mib; /* allocation size, MiB */
     unsigned seconds; /* run duration, s */
     soak_mode mode;  /* sequential | random | mixed | all */
     unsigned tick_s; /* seconds between tick records */
     uint64_t seed;   /* PRNG and shuffle seed */
+    probe_log_mode log_mode; /* append (default) or truncate at open */
 } soak_config;
 
 /* Reset `cfg` to the defaults. */
@@ -57,7 +68,7 @@ void soak_config_init(soak_config *cfg);
  *
  * size_mib and seconds are clamped to [SOAK_CONFIG_*_MIN, SOAK_CONFIG_*_MAX];
  * tick_s is clamped to [SOAK_CONFIG_TICK_S_MIN, SOAK_CONFIG_TICK_S_MAX];
- * the seed accepts any uint64_t.
+ * log_mode accepts only append|truncate; the seed accepts any uint64_t.
  */
 int soak_config_parse_line(soak_config *cfg, const char *line, size_t len);
 

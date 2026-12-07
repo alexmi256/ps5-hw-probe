@@ -7,6 +7,10 @@
 # A port on loopback that nothing listens on is refused immediately, so
 # ps5-status.sh must classify the loader as closed and exit 2 (or 3) without
 # hanging, and run.sh must refuse to send rather than connect.
+#
+# The run-identity checks (section 5) are pure log operations: a synthetic log
+# exercises the overlap refusal, --force, block-scoped verdict search and
+# log_mode pass-through without a console or an FTP server.
 
 set -euo pipefail
 
@@ -182,6 +186,178 @@ esac
 case "$vram_out" in
     *"not ready"*) : ;;
     *) fail "vram-burn-in.sh refusal message does not explain the console is not ready" ;;
+esac
+
+# 5. Run identity and the overlap refusal. These are pure log operations, so
+#    they need no console and no FTP. tools/log-guard.sh is the same code the
+#    two burn-in scripts use; the scripts are exercised through --check-log,
+#    which is the console-free form of their pre-flight.
+# shellcheck source=../tools/log-guard.sh
+. "$ROOT/tools/log-guard.sh"
+
+# A synthetic log with two completed runs and a third still in flight.
+cat > "$tmp/inflight.log" <<'EOF'
+run=1700000000-100 profile=/tmp/old.conf size_mib=64 seconds=60
+probe=ram-soak version=0.1.0
+RESULT: PASS
+run=1700000000-200 profile=/tmp/next.conf size_mib=64 seconds=60
+probe=ram-soak version=0.1.0
+RESULT: PASS
+run=1700000000-300 profile=/tmp/current.conf size_mib=64 seconds=3600
+probe=ram-soak version=0.1.0
+tick elapsed_s=30 bytes=100 errors=0
+EOF
+
+# 5a. The newest run has no RESULT and its 3600 s + margin has not elapsed, so
+#     both scripts must refuse, name the run, and say what --force does.
+for script in "$BURN_IN" "$VRAM_BURN_IN"; do
+    set +e
+    refusal="$(bash "$script" --check-log "$tmp/inflight.log" \
+        --now 1700000100 2>&1)"
+    rc=$?
+    set -e
+    case "$rc" in
+        75) : ;;
+        *) fail "$(basename "$script"): in-flight log exited $rc (want 75)" ;;
+    esac
+    case "$refusal" in
+        *refus*) : ;;
+        *) fail "$(basename "$script"): refusal does not say 'refus'" ;;
+    esac
+    case "$refusal" in
+        *"run=1700000000-300"*) : ;;
+        *) fail "$(basename "$script"): refusal does not name the in-flight run" ;;
+    esac
+    case "$refusal" in
+        *--force*) : ;;
+        *) fail "$(basename "$script"): refusal does not explain --force" ;;
+    esac
+done
+
+# 5b. --force proceeds for the deliberate case.
+for script in "$BURN_IN" "$VRAM_BURN_IN"; do
+    set +e
+    forced="$(bash "$script" --check-log "$tmp/inflight.log" \
+        --now 1700000100 --force 2>&1)"
+    rc=$?
+    set -e
+    case "$rc" in
+        0) : ;;
+        *) fail "$(basename "$script"): --force exited $rc (want 0)" ;;
+    esac
+    case "$forced" in
+        *--force*) : ;;
+        *) fail "$(basename "$script"): --force path does not report the override" ;;
+    esac
+done
+
+# 5c. Once the run's own seconds + margin has fully elapsed, a stale marker no
+#     longer blocks a new run.
+set +e
+bash "$BURN_IN" --check-log "$tmp/inflight.log" --now 1700004000 \
+    >/dev/null 2>&1
+rc=$?
+set -e
+case "$rc" in
+    0) : ;;
+    *) fail "an expired in-flight marker still refused (exit $rc, want 0)" ;;
+esac
+
+# 5d. A verdict is found inside its own run block, even with earlier runs in
+#     the file, and an earlier run's RESULT cannot satisfy a newer block.
+cat > "$tmp/blocks.log" <<'EOF'
+run=1000-1 profile=/tmp/a.conf size_mib=1 seconds=1
+probe=ram-soak version=0.1.0
+RESULT: PASS
+run=2000-2 profile=/tmp/b.conf size_mib=1 seconds=1
+probe=ram-soak version=0.1.0
+tick elapsed_s=1 bytes=1 errors=0
+EOF
+
+v1="$(log_guard_verdict "$tmp/blocks.log" 1000-1 || true)"
+v2="$(log_guard_verdict "$tmp/blocks.log" 2000-2 || true)"
+[ "$v1" = "RESULT: PASS" ] \
+    || fail "verdict for run 1000-1 is '$v1', want RESULT: PASS"
+if [ -n "$v2" ]; then
+    fail "run 2000-2 borrowed the earlier run's verdict: '$v2'"
+fi
+block2="$(log_guard_block "$tmp/blocks.log" 2000-2 || true)"
+case "$block2" in
+    *"run=1000-1"*|*"RESULT: PASS"*)
+        fail "run 2000-2's block leaks an earlier run's lines" ;;
+    *) : ;;
+esac
+
+# And a completed later run is found even when both runs passed.
+cat >> "$tmp/blocks.log" <<'EOF'
+RESULT: PASS
+EOF
+v2="$(log_guard_verdict "$tmp/blocks.log" 2000-2 || true)"
+[ "$v2" = "RESULT: PASS" ] \
+    || fail "verdict for run 2000-2 is '$v2' after its RESULT was appended"
+
+# 5e. log_mode parses in the profiles and the scripts pass it through: append
+#     (the default, preserving #31) and truncate (the burn-in profiles). The
+#     payload side of these two modes is pinned by out/test_probe and the
+#     ram-soak/vram-pattern config tests.
+printf 'size_mib=64\nseconds=60\nmode=all\ntick_s=60\nlog_mode=truncate\n' \
+    > "$tmp/mode-truncate.conf"
+printf 'size_mib=64\nseconds=60\nmode=all\ntick_s=60\nlog_mode=append\n' \
+    > "$tmp/mode-append.conf"
+printf 'size_mib=64\nseconds=60\nmode=all\ntick_s=60\n' \
+    > "$tmp/mode-default.conf"
+printf 'size_mib=4\nseconds=60\ntick_s=60\nverify_every=1\nlog_mode=truncate\n' \
+    > "$tmp/vram-mode.conf"
+
+[ "$(log_guard_cfg_get log_mode "$tmp/mode-truncate.conf" append)" = truncate ] \
+    || fail "log_mode=truncate did not parse"
+[ "$(log_guard_cfg_get log_mode "$tmp/mode-append.conf" append)" = append ] \
+    || fail "log_mode=append did not parse"
+[ "$(log_guard_cfg_get log_mode "$tmp/mode-default.conf" append)" = append ] \
+    || fail "a missing log_mode did not default to append"
+log_guard_mode_ok truncate || fail "truncate rejected by log_guard_mode_ok"
+log_guard_mode_ok append || fail "append rejected by log_guard_mode_ok"
+if log_guard_mode_ok truncated; then
+    fail "bad log_mode value accepted"
+fi
+
+set +e
+dry_burn="$(bash "$BURN_IN" "$tmp/mode-truncate.conf" --dry-run 2>&1)"
+rc=$?
+set -e
+case "$rc" in
+    0) : ;;
+    *) fail "burn-in.sh --dry-run exited $rc (want 0)" ;;
+esac
+case "$dry_burn" in
+    *log_mode=truncate*) : ;;
+    *) fail "burn-in.sh --dry-run lost log_mode=truncate" ;;
+esac
+
+set +e
+dry_burn_append="$(bash "$BURN_IN" "$tmp/mode-append.conf" --dry-run 2>&1)"
+rc=$?
+set -e
+case "$rc" in
+    0) : ;;
+    *) fail "burn-in.sh --dry-run (append) exited $rc (want 0)" ;;
+esac
+case "$dry_burn_append" in
+    *log_mode=append*) : ;;
+    *) fail "burn-in.sh --dry-run lost log_mode=append" ;;
+esac
+
+set +e
+dry_vram="$(bash "$VRAM_BURN_IN" "$tmp/vram-mode.conf" --dry-run 2>&1)"
+rc=$?
+set -e
+case "$rc" in
+    0) : ;;
+    *) fail "vram-burn-in.sh --dry-run exited $rc (want 0)" ;;
+esac
+case "$dry_vram" in
+    *log_mode=truncate*) : ;;
+    *) fail "vram-burn-in.sh --dry-run lost log_mode=truncate" ;;
 esac
 
 if [ "$failures" -eq 0 ]; then

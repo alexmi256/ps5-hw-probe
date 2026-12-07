@@ -325,13 +325,16 @@ a known depth-3 path** and the runner fetches that exact path:
 
 The append/truncate decision is explicit. `probe_open()` appends; a payload
 that wants a fresh file calls `probe_open_flags(name, version,
-PROBE_LOG_TRUNCATE)`, which truncates once at the start of the run. The header
-records which happened (`log=append path=...` or `log=truncated path=...`) and
-names the path actually opened. `probe_path()` returns that same resolved path,
+PROBE_LOG_TRUNCATE)` or sets `log_mode=truncate` in its config, which truncates
+once at the start of the run. The header records which happened (`log=append
+path=...` or `log=truncated path=...`) and names the path actually opened. The
+burn-in runners append a `run=<epoch>-<pid> profile=... size_mib=...
+seconds=...` marker before launch; truncate keeps the trailing marker, so a
+fresh file still identifies its own run and a second runner can refuse an
+overlap (issue #41). `probe_path()` returns that same resolved path,
 so a payload's own records cannot point at a different file. A long-running
-runner such as `tools/burn-in.sh` may also truncate the log before sending when
-it wants only this run's records; that is a deliberate operator action, not the
-default.
+runner such as `tools/burn-in.sh` uses the marker to delimit its verdict block;
+that is a deliberate operator action, not the default.
 
 That design is a direct consequence of the console's behaviour, not a
 preference — anything that assumes a working `ls` will silently capture nothing,

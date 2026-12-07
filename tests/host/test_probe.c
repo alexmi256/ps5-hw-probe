@@ -10,8 +10,11 @@
  *
  * The append/truncate decision is pinned too: probe_open() appends, so a rerun
  * keeps the previous run's records, while probe_open_flags(..., PROBE_LOG_TRUNCATE)
- * truncates once and says so. probe_path() must return the file that was
- * actually opened, so hello-log cannot print a different path again.
+ * truncates once and says so. Truncate keeps a trailing run= marker written by
+ * the burn-in runner, because that line is the identity of the run now starting,
+ * but drops a marker followed by its own records (a stale earlier run).
+ * probe_path() must return the file that was actually opened, so hello-log
+ * cannot print a different path again.
  */
 #define _POSIX_C_SOURCE 200809L
 
@@ -227,6 +230,75 @@ static void test_truncate_flag(const char *path)
     }
 }
 
+static void test_truncate_keeps_run_marker(const char *path)
+{
+    char buf[BUF_CAP];
+    char *lines[MAX_LINES];
+    const char *marker =
+        "run=1700000000-1234 profile=/tmp/ram-soak.conf size_mib=64 seconds=60";
+    char seeded[BUF_CAP];
+    size_t n;
+
+    /* A runner appends its marker just before launching. Truncate discards the
+     * earlier run but must keep that marker: it is the identity of this run. */
+    (void)snprintf(seeded, sizeof seeded,
+                   "old=run\nRESULT: PASS\n%s\n", marker);
+    CHECK(write_log(path, seeded) == 0, "cannot seed %s", path);
+    probe_set_path(path);
+    CHECK(probe_open_mode("hello", "0.1.0", PROBE_LOG_MODE_TRUNCATE) == 0,
+          "probe_open_mode(truncate) returned non-zero");
+    CHECK(strcmp(probe_log_mode_name(PROBE_LOG_MODE_TRUNCATE), "truncate") == 0,
+          "truncate mode name is not 'truncate'");
+    CHECK(strcmp(probe_log_mode_name(PROBE_LOG_MODE_APPEND), "append") == 0,
+          "append mode name is not 'append'");
+    CHECK(probe_record("fresh=run") == 0, "probe_record failed");
+    CHECK(probe_result(0, NULL) == 0, "probe_result(0) must return 0");
+
+    CHECK(read_log(path, buf, sizeof buf) == 0, "read_log failed for %s", path);
+    n = split_lines(buf, lines, MAX_LINES);
+    CHECK(n == 5, "expected 5 lines after truncate + marker, got %zu", n);
+    CHECK(strstr(buf, "old=run") == NULL,
+          "PROBE_LOG_TRUNCATE left the earlier run in place");
+
+    if (n >= 5) {
+        CHECK(strcmp(lines[0], "probe=hello version=0.1.0") == 0,
+              "header got '%s'", lines[0]);
+        CHECK(strstr(lines[1], "log=truncated path=") == lines[1],
+              "truncate record got '%s'", lines[1]);
+        CHECK(strcmp(lines[2], marker) == 0,
+              "run marker was not kept: got '%s'", lines[2]);
+        CHECK(strcmp(lines[3], "fresh=run") == 0, "fresh record got '%s'",
+              lines[3]);
+        CHECK(strcmp(lines[4], "RESULT: PASS") == 0, "last line got '%s'",
+              lines[4]);
+    }
+}
+
+static void test_truncate_drops_stale_marker(const char *path)
+{
+    char buf[BUF_CAP];
+    char *lines[MAX_LINES];
+    size_t n;
+
+    /* A marker followed by its own records belongs to an older, unfinished
+     * run. A manual truncating send must not inherit that identity. */
+    CHECK(write_log(path,
+                    "run=1600000000-99 profile=/tmp/old.conf size_mib=1 "
+                    "seconds=1\ntick elapsed_s=1 bytes=1 errors=0\n") == 0,
+          "cannot seed %s", path);
+    probe_set_path(path);
+    CHECK(probe_open_mode("hello", "0.1.0", PROBE_LOG_MODE_TRUNCATE) == 0,
+          "probe_open_mode(truncate) returned non-zero");
+    CHECK(probe_record("fresh=run") == 0, "probe_record failed");
+    CHECK(probe_result(0, NULL) == 0, "probe_result(0) must return 0");
+
+    CHECK(read_log(path, buf, sizeof buf) == 0, "read_log failed for %s", path);
+    n = split_lines(buf, lines, MAX_LINES);
+    CHECK(n == 4, "expected 4 lines after dropping a stale marker, got %zu", n);
+    CHECK(strstr(buf, "run=1600000000-99") == NULL,
+          "a stale run marker was kept");
+}
+
 static void test_result_without_open(const char *path)
 {
     /* The previous test closed the log, so the module is already in its
@@ -253,6 +325,8 @@ int main(void)
     test_skip(tmpl);
     test_append_preserves_previous_run(tmpl);
     test_truncate_flag(tmpl);
+    test_truncate_keeps_run_marker(tmpl);
+    test_truncate_drops_stale_marker(tmpl);
     test_result_without_open(tmpl);
 
     unlink(tmpl);

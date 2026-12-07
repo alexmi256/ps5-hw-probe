@@ -59,23 +59,28 @@ int main(void)
     soak_result result;
     size_t i;
 
-    if (probe_open("ram-soak", VERSION) != 0) {
-        return 1;
-    }
-
+    /* The log mode comes from the config, so the config is read first. A
+     * config we cannot read is reported in a normal append-mode log. */
     soak_config_init(&cfg);
     if (soak_config_load(&cfg, CONFIG_PATH, &rejected) != 0) {
+        if (probe_open("ram-soak", VERSION) != 0) {
+            return 1;
+        }
         probe_record("config=error path=%s", CONFIG_PATH);
         return probe_result(-1, "cannot read %s", CONFIG_PATH);
+    }
+    if (probe_open_mode("ram-soak", VERSION, cfg.log_mode) != 0) {
+        return 1;
     }
 
     /* Record what was actually used, including how many malformed lines the
      * parser had to drop, so a run is reproducible from its own log. */
     probe_record("config=size_mib=%lu seconds=%u mode=%s tick_s=%u "
-                 "seed=%lu rejected=%lu",
+                 "seed=%lu log_mode=%s rejected=%lu",
                  (unsigned long)cfg.size_mib, cfg.seconds,
                  soak_mode_name(cfg.mode), cfg.tick_s,
-                 (unsigned long)cfg.seed, (unsigned long)rejected);
+                 (unsigned long)cfg.seed, probe_log_mode_name(cfg.log_mode),
+                 (unsigned long)rejected);
 
     requested_bytes = cfg.size_mib * 1024u * 1024u;
     buf = malloc(requested_bytes);

@@ -146,6 +146,51 @@ The console firmware and builder belong to the transcript header written by
 - A test that cannot run (no GPU context, allocation refused) prints
   `RESULT: SKIP <reason>` and exits 0 — a skip is a result, not a failure.
 
+### Run identity and log mode
+
+The log is append-only by default, so one file can hold several runs. To keep a
+verdict attributable to the run that produced it, the burn-in runners append a
+marker before they launch:
+
+```
+run=<epoch>-<pid> profile=<path> size_mib=<n> seconds=<n>
+```
+
+A run's block is everything after that marker up to the next `run=` line. The
+runner searches for `RESULT:` only inside its own block; an earlier verdict
+cannot satisfy it and a later run's records cannot bury it. A marker with no
+`RESULT:` after it means that run is still in flight, hung, or was never
+launched.
+
+`log_mode` in a payload config selects how the payload opens its file:
+
+| value | behaviour | use |
+|---|---|---|
+| `append` (default) | open with `O_APPEND`; earlier runs survive | a direct send, or any run where a hang must keep the records already written (`#31`) |
+| `truncate` | `O_TRUNC` once at open; earlier runs are discarded | a long burn-in that should start from a clean file |
+
+The payload records the decision in its `log=append|truncated path=...` line.
+Truncate removes earlier records but keeps the last `run=` marker the runner
+left, so the new file still identifies its run; truncation happens once at
+open, never mid-run. The default stays `append`: destroying the previous log is
+the exception, and a hung run is exactly when its records are worth most.
+
+The burn-in profiles under `configs/` set `log_mode=truncate`. Their scripts
+still fetch the log before launching and refuse to start when the newest marker
+has no `RESULT:` and its own `seconds` plus a 120 s margin has not elapsed:
+
+```
+burn-in.sh: refusing to start: a run is still in flight
+burn-in.sh:   run=... profile=... size_mib=64 seconds=3600
+```
+
+That is exit `75`. `--force` overrides it for the deliberate case, but does not
+make the overlap safe: both runs share one console and one log, so the
+in-flight verdict may be overwritten or lost. The refusal text says this.
+`burn-in.sh --check-log FILE [--now EPOCH] [--force]` runs the same check
+against a saved log without a console; `--dry-run` prints the effective config
+and exits.
+
 ## Git and review
 
 - Conventional Commits: `feat(ram-pattern): add address-in-address pass`.
