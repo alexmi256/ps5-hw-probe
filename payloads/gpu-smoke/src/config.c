@@ -92,6 +92,24 @@ static int clamp_submit_mode(unsigned long long v)
     return (int)v;
 }
 
+static unsigned clamp_init_timeout_ms(unsigned long long v)
+{
+    if (v < GPU_CONFIG_INIT_TIMEOUT_MS_MIN) {
+        return GPU_CONFIG_INIT_TIMEOUT_MS_MIN;
+    }
+    if (v > GPU_CONFIG_INIT_TIMEOUT_MS_MAX) {
+        return GPU_CONFIG_INIT_TIMEOUT_MS_MAX;
+    }
+    return (unsigned)v;
+}
+
+/* 0 is legal (discovery only), so only the top is clamped. */
+static unsigned clamp_teardown_call(unsigned long long v)
+{
+    return v > GPU_CONFIG_TEARDOWN_CALL_MAX ? GPU_CONFIG_TEARDOWN_CALL_MAX
+                                            : (unsigned)v;
+}
+
 void gpu_config_init(gpu_config *cfg)
 {
     cfg->fence_timeout_ms = GPU_CONFIG_DEFAULT_FENCE_TIMEOUT_MS;
@@ -99,6 +117,8 @@ void gpu_config_init(gpu_config *cfg)
     cfg->value_seed = GPU_CONFIG_DEFAULT_VALUE_SEED;
     cfg->strategy = GPU_STRATEGY_PLAIN;
     cfg->submit_mode = GPU_CONFIG_DEFAULT_SUBMIT_MODE;
+    cfg->init_timeout_ms = GPU_CONFIG_DEFAULT_INIT_TIMEOUT_MS;
+    cfg->teardown_call = GPU_CONFIG_DEFAULT_TEARDOWN_CALL;
 }
 
 int gpu_config_parse_line(gpu_config *cfg, const char *line, size_t len)
@@ -159,6 +179,20 @@ int gpu_config_parse_line(gpu_config *cfg, const char *line, size_t len)
             return -1;
         }
         cfg->submit_mode = clamp_submit_mode(v);
+        return 0;
+    }
+    if (key_matches(p, key_end, "init_timeout_ms")) {
+        if (parse_unsigned(val, val_end, &v) != 0) {
+            return -1;
+        }
+        cfg->init_timeout_ms = clamp_init_timeout_ms(v);
+        return 0;
+    }
+    if (key_matches(p, key_end, "teardown_call")) {
+        if (parse_unsigned(val, val_end, &v) != 0) {
+            return -1;
+        }
+        cfg->teardown_call = clamp_teardown_call(v);
         return 0;
     }
     return 0; /* unknown key */

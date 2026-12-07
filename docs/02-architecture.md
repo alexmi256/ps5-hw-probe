@@ -251,13 +251,24 @@ So a payload cannot print its verdict, and a runner cannot list the filesystem t
 find one. `common/probe.c` (issue #2) therefore writes results to a **flat file at
 a known depth-3 path** and the runner fetches that exact path:
 
-1. append each record to `/data/probe-<name>.log` with `O_APPEND`, flushed per
-   line — a hang mid-test still leaves the records that were produced;
+1. open `/data/probe-<name>.log`, by default with `O_APPEND`, and append each
+   record, flushed per line — a hang mid-test still leaves the records that were
+   produced, and a rerun does not destroy the previous run's log;
 2. write the `RESULT:` line last and `fsync` it;
 3. optionally emit one UDP datagram to a host read from
    `/data/ps5-hw-probe/agent.conf`, for live observation;
-4. the runner truncates the log before the run and `RETR`s it afterwards, never
-   listing a directory.
+4. the runner `RETR`s the log by exact path afterwards, never listing a
+   directory.
+
+The append/truncate decision is explicit. `probe_open()` appends; a payload
+that wants a fresh file calls `probe_open_flags(name, version,
+PROBE_LOG_TRUNCATE)`, which truncates once at the start of the run. The header
+records which happened (`log=append path=...` or `log=truncated path=...`) and
+names the path actually opened. `probe_path()` returns that same resolved path,
+so a payload's own records cannot point at a different file. A long-running
+runner such as `tools/burn-in.sh` may also truncate the log before sending when
+it wants only this run's records; that is a deliberate operator action, not the
+default.
 
 That design is a direct consequence of the console's behaviour, not a
 preference — anything that assumes a working `ls` will silently capture nothing,

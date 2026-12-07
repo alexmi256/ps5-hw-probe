@@ -104,7 +104,14 @@ A transcript is only useful if it names its builder. Every run records:
 2. the SDK release used;
 3. the firmware version of the console.
 
-`tools/run.sh` writes (1) and (2) into the log header; the operator supplies (3).
+`tools/run.sh` writes all three into the log header as `builder=`, `sdk=` /
+`sdk_version=` and `firmware=`. The builder comes from `PS5_BUILDER`, the
+container build-environment file, the `ps5-hw-probe-build` image id, or
+`clang --version`; the SDK comes from `PS5_PAYLOAD_SDK` / the usual install
+locations and `PS5_SDK_VERSION`; the firmware comes from `--firmware` or
+`PS5_FIRMWARE`. Any value that cannot be determined is written as `unknown`,
+never guessed. `tools/run.sh --header-only` writes the same header without
+contacting a console, which is how the host test pins it.
 
 ## Code rules
 
@@ -123,10 +130,15 @@ A transcript is only useful if it names its builder. Every run records:
 ## Output contract
 
 ```
-probe=<name> version=<semver> fw=<version-or-unknown> seed=<hex> <key>=<value> ...
+probe=<name> version=<semver>
+log=<append|truncated> path=<resolved-path>
 <record lines, one per line, key=value>
 RESULT: PASS | RESULT: FAIL <n> errors | RESULT: SKIP <reason>
 ```
+
+A run's config record carries the seed (for example `config=... seed=24242`).
+The console firmware and builder belong to the transcript header written by
+`tools/run.sh`, not to the payload, which cannot determine them.
 
 - `RESULT:` is always the last line and always present, including on refusal.
 - Numeric values are decimal; addresses and hashes are lowercase hex with a

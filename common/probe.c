@@ -17,32 +17,53 @@
 static FILE *g_file = NULL;
 static int g_fd = -1;
 static const char *g_path = NULL;
+static char g_resolved[256];
 
 void probe_set_path(const char *path)
 {
     g_path = path;
+    g_resolved[0] = '\0';
+}
+
+const char *probe_path(void)
+{
+    if (g_resolved[0] != '\0') {
+        return g_resolved;
+    }
+    return g_path;
 }
 
 int probe_open(const char *name, const char *version)
 {
-    char buf[256];
-    const char *path = g_path;
+    return probe_open_flags(name, version, PROBE_LOG_APPEND);
+}
+
+int probe_open_flags(const char *name, const char *version, unsigned flags)
+{
+    const int truncate = (flags & PROBE_LOG_TRUNCATE) != 0u;
+    const int oflags = O_WRONLY | O_CREAT |
+                       (truncate ? O_TRUNC : O_APPEND);
+    const char *mode = truncate ? "w" : "a";
     int fd;
     FILE *f;
+    int n;
 
-    if (path == NULL) {
-        int n = snprintf(buf, sizeof buf, "/data/probe-%s.log", name);
-        if (n < 0 || (size_t)n >= sizeof buf) {
-            return -1;
-        }
-        path = buf;
+    if (g_path != NULL) {
+        n = snprintf(g_resolved, sizeof g_resolved, "%s", g_path);
+    } else {
+        n = snprintf(g_resolved, sizeof g_resolved, "/data/probe-%s.log",
+                     name);
+    }
+    if (n < 0 || (size_t)n >= sizeof g_resolved) {
+        g_resolved[0] = '\0';
+        return -1;
     }
 
-    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    fd = open(g_resolved, oflags, 0666);
     if (fd < 0) {
         return -1;
     }
-    f = fdopen(fd, "w");
+    f = fdopen(fd, mode);
     if (f == NULL) {
         close(fd);
         return -1;
@@ -52,6 +73,8 @@ int probe_open(const char *name, const char *version)
     g_file = f;
 
     if (fprintf(g_file, "probe=%s version=%s\n", name, version) < 0 ||
+        fprintf(g_file, "log=%s path=%s\n", truncate ? "truncated" : "append",
+                g_resolved) < 0 ||
         fflush(g_file) != 0) {
         fclose(g_file);
         g_file = NULL;

@@ -2,11 +2,16 @@
  * Host tests for common/probe.c.
  *
  * The output channel is the one thing every payload depends on, so its format
- * is pinned here: a header line first, then key=value records in order, then
- * exactly one RESULT: line as the last line. probe_result() must also return
- * the process exit code, and each of the three verdict forms must be
- * producible — a FAIL that has never been exercised is a "PASS" that means
- * nothing on the console.
+ * is pinned here: a header line first, a log=append|truncated record naming the
+ * resolved path, then key=value records in order, then exactly one RESULT: line
+ * as the last line. probe_result() must also return the process exit code, and
+ * each of the three verdict forms must be producible — a FAIL that has never
+ * been exercised is a "PASS" that means nothing on the console.
+ *
+ * The append/truncate decision is pinned too: probe_open() appends, so a rerun
+ * keeps the previous run's records, while probe_open_flags(..., PROBE_LOG_TRUNCATE)
+ * truncates once and says so. probe_path() must return the file that was
+ * actually opened, so hello-log cannot print a different path again.
  */
 #define _POSIX_C_SOURCE 200809L
 
@@ -46,6 +51,20 @@ static int read_log(const char *path, char *buf, size_t cap)
     return 0;
 }
 
+static int write_log(const char *path, const char *body)
+{
+    FILE *f = fopen(path, "wb");
+
+    if (f == NULL) {
+        return -1;
+    }
+    if (fputs(body, f) < 0) {
+        fclose(f);
+        return -1;
+    }
+    return fclose(f) == 0 ? 0 : -1;
+}
+
 static size_t split_lines(char *buf, char **lines, size_t max_lines)
 {
     size_t n = 0;
@@ -69,29 +88,37 @@ static void test_pass(const char *path)
 {
     char buf[BUF_CAP];
     char *lines[MAX_LINES];
+    char log_line[BUF_CAP];
     size_t n;
 
+    (void)unlink(path);
     probe_set_path(path);
     CHECK(probe_open("hello", "0.1.0") == 0, "probe_open returned non-zero");
+    CHECK(probe_path() != NULL && strcmp(probe_path(), path) == 0,
+          "probe_path '%s', want the opened path '%s'",
+          probe_path() != NULL ? probe_path() : "(null)", path);
     CHECK(probe_record("channel=flat-file") == 0, "probe_record channel failed");
     CHECK(probe_record("note=host test") == 0, "probe_record note failed");
     CHECK(probe_result(0, NULL) == 0, "probe_result(0) must return 0");
 
     CHECK(read_log(path, buf, sizeof buf) == 0, "read_log failed for %s", path);
     n = split_lines(buf, lines, MAX_LINES);
-    CHECK(n == 4, "expected 4 lines, got %zu", n);
+    CHECK(n == 5, "expected 5 lines, got %zu", n);
 
-    if (n >= 4) {
+    if (n >= 5) {
         CHECK(strcmp(lines[0], "probe=hello version=0.1.0") == 0,
               "header got '%s'", lines[0]);
         CHECK(strstr(lines[0], "probe=") != NULL, "header missing probe=");
         CHECK(strstr(lines[0], "version=") != NULL, "header missing version=");
-        CHECK(strcmp(lines[1], "channel=flat-file") == 0,
-              "record 1 got '%s'", lines[1]);
-        CHECK(strcmp(lines[2], "note=host test") == 0,
-              "record 2 got '%s'", lines[2]);
-        CHECK(strcmp(lines[3], "RESULT: PASS") == 0,
-              "last line got '%s'", lines[3]);
+        (void)snprintf(log_line, sizeof log_line, "log=append path=%s", path);
+        CHECK(strcmp(lines[1], log_line) == 0, "log record got '%s'",
+              lines[1]);
+        CHECK(strcmp(lines[2], "channel=flat-file") == 0,
+              "record 1 got '%s'", lines[2]);
+        CHECK(strcmp(lines[3], "note=host test") == 0,
+              "record 2 got '%s'", lines[3]);
+        CHECK(strcmp(lines[4], "RESULT: PASS") == 0,
+              "last line got '%s'", lines[4]);
     }
 }
 
@@ -101,6 +128,7 @@ static void test_fail(const char *path)
     char *lines[MAX_LINES];
     size_t n;
 
+    (void)unlink(path);
     probe_set_path(path);
     CHECK(probe_open("hello", "0.1.0") == 0, "probe_open returned non-zero");
     CHECK(probe_record("errors=3") == 0, "probe_record failed");
@@ -108,11 +136,11 @@ static void test_fail(const char *path)
 
     CHECK(read_log(path, buf, sizeof buf) == 0, "read_log failed for %s", path);
     n = split_lines(buf, lines, MAX_LINES);
-    CHECK(n == 3, "expected 3 lines, got %zu", n);
+    CHECK(n == 4, "expected 4 lines, got %zu", n);
 
-    if (n >= 3) {
-        CHECK(strcmp(lines[2], "RESULT: FAIL 3 errors") == 0,
-              "last line got '%s'", lines[2]);
+    if (n >= 4) {
+        CHECK(strcmp(lines[3], "RESULT: FAIL 3 errors") == 0,
+              "last line got '%s'", lines[3]);
     }
 }
 
@@ -122,6 +150,7 @@ static void test_skip(const char *path)
     char *lines[MAX_LINES];
     size_t n;
 
+    (void)unlink(path);
     probe_set_path(path);
     CHECK(probe_open("hello", "0.1.0") == 0, "probe_open returned non-zero");
     CHECK(probe_result(-1, "no GPU context") == 0,
@@ -129,11 +158,72 @@ static void test_skip(const char *path)
 
     CHECK(read_log(path, buf, sizeof buf) == 0, "read_log failed for %s", path);
     n = split_lines(buf, lines, MAX_LINES);
-    CHECK(n == 2, "expected 2 lines, got %zu", n);
+    CHECK(n == 3, "expected 3 lines, got %zu", n);
 
-    if (n >= 2) {
-        CHECK(strcmp(lines[1], "RESULT: SKIP no GPU context") == 0,
-              "last line got '%s'", lines[1]);
+    if (n >= 3) {
+        CHECK(strcmp(lines[2], "RESULT: SKIP no GPU context") == 0,
+              "last line got '%s'", lines[2]);
+    }
+}
+
+static void test_append_preserves_previous_run(const char *path)
+{
+    char buf[BUF_CAP];
+    char *lines[MAX_LINES];
+    size_t n;
+
+    CHECK(write_log(path, "previous=run\n") == 0, "cannot seed %s", path);
+    probe_set_path(path);
+    CHECK(probe_open("hello", "0.1.0") == 0, "probe_open returned non-zero");
+    CHECK(probe_record("second=run") == 0, "probe_record failed");
+    CHECK(probe_result(0, NULL) == 0, "probe_result(0) must return 0");
+
+    CHECK(read_log(path, buf, sizeof buf) == 0, "read_log failed for %s", path);
+    n = split_lines(buf, lines, MAX_LINES);
+    CHECK(n == 5, "expected 5 lines after append, got %zu", n);
+
+    if (n >= 5) {
+        CHECK(strcmp(lines[0], "previous=run") == 0,
+              "append lost the previous record: line 1 is '%s'", lines[0]);
+        CHECK(strcmp(lines[1], "probe=hello version=0.1.0") == 0,
+              "second header got '%s'", lines[1]);
+        CHECK(strstr(lines[2], "log=append path=") == lines[2],
+              "append record got '%s'", lines[2]);
+        CHECK(strcmp(lines[3], "second=run") == 0, "second record got '%s'",
+              lines[3]);
+        CHECK(strcmp(lines[4], "RESULT: PASS") == 0, "last line got '%s'",
+              lines[4]);
+    }
+}
+
+static void test_truncate_flag(const char *path)
+{
+    char buf[BUF_CAP];
+    char *lines[MAX_LINES];
+    size_t n;
+
+    CHECK(write_log(path, "previous=run\n") == 0, "cannot seed %s", path);
+    probe_set_path(path);
+    CHECK(probe_open_flags("hello", "0.1.0", PROBE_LOG_TRUNCATE) == 0,
+          "probe_open_flags returned non-zero");
+    CHECK(probe_record("fresh=run") == 0, "probe_record failed");
+    CHECK(probe_result(0, NULL) == 0, "probe_result(0) must return 0");
+
+    CHECK(read_log(path, buf, sizeof buf) == 0, "read_log failed for %s", path);
+    n = split_lines(buf, lines, MAX_LINES);
+    CHECK(n == 4, "expected 4 lines after truncate, got %zu", n);
+    CHECK(strstr(buf, "previous=run") == NULL,
+          "PROBE_LOG_TRUNCATE left the previous run in place");
+
+    if (n >= 4) {
+        CHECK(strcmp(lines[0], "probe=hello version=0.1.0") == 0,
+              "header got '%s'", lines[0]);
+        CHECK(strstr(lines[1], "log=truncated path=") == lines[1],
+              "truncate record got '%s'", lines[1]);
+        CHECK(strcmp(lines[2], "fresh=run") == 0, "fresh record got '%s'",
+              lines[2]);
+        CHECK(strcmp(lines[3], "RESULT: PASS") == 0, "last line got '%s'",
+              lines[3]);
     }
 }
 
@@ -161,6 +251,8 @@ int main(void)
     test_pass(tmpl);
     test_fail(tmpl);
     test_skip(tmpl);
+    test_append_preserves_previous_run(tmpl);
+    test_truncate_flag(tmpl);
     test_result_without_open(tmpl);
 
     unlink(tmpl);
@@ -169,6 +261,6 @@ int main(void)
         fprintf(stderr, "%d check(s) failed\n", failures);
         return 1;
     }
-    printf("probe: output channel OK\n");
+    printf("probe: output channel + path + append/truncate OK\n");
     return 0;
 }
