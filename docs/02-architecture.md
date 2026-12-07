@@ -242,13 +242,37 @@ and proves, before it runs, that it is not already wedged.
 
 Three pieces implement that contract (`common/gpu.c`, `common/gpu-lifecycle.c`):
 
-1. **Busy marker.** The payload writes `/data/ps5-hw-probe/gpu-busy` before its
-   first AGC call (`sceAgcInit`) and removes it only after a clean teardown. If
-   the process hangs — init wedged, or a fence that never returns — the marker
-   is left behind, and the next run reads it and refuses with
-   `RESULT: SKIP graphics stack previously wedged; reboot the console` before it
-   touches AGC. On a fence timeout the process also leaves the marker, because a
-   submission may still be in flight and the stack is plausibly wedged.
+1. **Busy marker with a boot identity.** The payload writes
+   `/data/ps5-hw-probe/gpu-busy` before its first AGC call (`sceAgcInit`) and
+   removes it only after a clean teardown. The file is deliberately a
+   human-readable `key=value` marker an operator can fetch over FTP:
+
+   ```
+   probe=<payload name> version=<payload version>
+   written=<UTC timestamp, YYYY-MM-DDTHH:MM:SSZ>
+   boot_mono=<CLOCK_MONOTONIC seconds when written>
+   state=wedged
+   ```
+
+   On read the payload parses `boot_mono`. `CLOCK_MONOTONIC` resets at boot, so
+   a stored value more than `GPU_MARKER_BOOT_TOLERANCE_S` (default 5 s) ahead
+   of the current monotonic clock was written by an earlier boot. That marker
+   is stale: the run records
+   `gpu-busy=stale stored_mono=<n> current_mono=<n> action=cleared`, removes the
+   file and continues. The tolerance exists because a coarse `CLOCK_MONOTONIC`
+   may advance in ticks rather than exact seconds; NTP cannot move the
+   monotonic clock, so a wall-clock step is not a reason to widen it. A marker
+   with a missing or unparseable `boot_mono` is treated as still wedged — it
+   cannot prove a reboot, so clearing it would weaken the same-boot refusal.
+
+   If the process hangs — init wedged, or a fence that never returns — the
+   marker is left behind. A marker from this boot makes the next run refuse
+   with
+   `RESULT: SKIP graphics stack previously wedged; reboot the console or delete /data/ps5-hw-probe/gpu-busy`
+   before it touches AGC. Both instructions now work: a reboot makes the
+   marker stale, and deleting it removes the condition. On a fence timeout the
+   process also leaves the marker, because a submission may still be in flight
+   and the stack is plausibly wedged.
 2. **Driver-call watchdog.** Driver calls can block, and a blocked call is
    precisely the wedge that must not hang the loader. Before `sceAgcInit` the
    payload arms a timer (`init_timeout_ms`, default 5000); `vram-pattern`
@@ -293,8 +317,12 @@ nothing, a clean run clears the busy marker either way.
 
 The upshot for an operator: **run one GPU payload, read its verdict, then reboot
 before running another.** A payload that returns normally has cleared the
-marker; a payload that hangs has left it, and the console needs a power cycle
-before the next attempt.
+marker; a payload that hangs has left it, and if it is from this boot the next
+run refuses. A power cycle is enough for a marker written by this code: the
+next GPU payload sees the stored monotonic value ahead of the new boot's clock,
+records `gpu-busy=stale` and clears it. Manual deletion is only needed for a
+marker with no `boot_mono` (an older format or a damaged file) or when an
+unlink fails.
 
 ## Output channel (measured on firmware 13.60)
 

@@ -18,11 +18,38 @@ static FILE *g_file = NULL;
 static int g_fd = -1;
 static const char *g_path = NULL;
 static char g_resolved[256];
+static char g_name[64] = "unknown";
+static char g_version[64] = "unknown";
 
 void probe_set_path(const char *path)
 {
     g_path = path;
     g_resolved[0] = '\0';
+}
+
+const char *probe_name(void)
+{
+    return g_name;
+}
+
+const char *probe_version(void)
+{
+    return g_version;
+}
+
+static void copy_identity(char *dst, size_t size, const char *src)
+{
+    int n;
+
+    if (src == NULL || src[0] == '\0') {
+        src = "unknown";
+    }
+    n = snprintf(dst, size, "%s", src);
+    if (n < 0 || (size_t)n >= size) {
+        /* Truncation is harmless here: an identity in the marker is for a
+         * human reading it, not part of the output contract. */
+        dst[size - 1u] = '\0';
+    }
 }
 
 const char *probe_path(void)
@@ -71,6 +98,8 @@ int probe_open_flags(const char *name, const char *version, unsigned flags)
 
     g_fd = fd;
     g_file = f;
+    copy_identity(g_name, sizeof g_name, name);
+    copy_identity(g_version, sizeof g_version, version);
 
     if (fprintf(g_file, "probe=%s version=%s\n", name, version) < 0 ||
         fprintf(g_file, "log=%s path=%s\n", truncate ? "truncated" : "append",

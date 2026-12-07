@@ -16,7 +16,9 @@
  *   - ladder: requested, then halves floored at 4 MiB; a sub-floor request is a
  *     single step; capacity is respected.
  *   - marker: absent means not present, a non-empty file means present, and an
- *     empty file means not present (a truncated marker must not refuse).
+ *     empty file means not present (a truncated marker must not refuse). The
+ *     marker now carries boot_mono, so an earlier-boot marker is stale and is
+ *     recorded and cleared, while a same-boot marker still refuses.
  */
 #define _POSIX_C_SOURCE 200809L
 
@@ -24,6 +26,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "../../common/gpu-strategy.h"
@@ -753,12 +756,167 @@ static void write_file(const char *path, const char *body)
     }
 }
 
+static long long test_mono_now(void)
+{
+    struct timespec ts;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return (long long)ts.tv_sec;
+}
+
+static void write_marker_with_mono(const char *path, long long stored_mono)
+{
+    char body[256];
+
+    (void)snprintf(body, sizeof body,
+                   "probe=gpu-test version=0.0.0\n"
+                   "written=1970-01-01T00:00:00Z\n"
+                   "boot_mono=%lld\n"
+                   "state=wedged\n",
+                   stored_mono);
+    write_file(path, body);
+}
+
 static void test_marker_default_path(void)
 {
     /* A payload never overrides the path; it must be the fixed /data file. */
     CHECK(strcmp(gpu_marker_path(), "/data/ps5-hw-probe/gpu-busy") == 0,
           "marker path '%s', want /data/ps5-hw-probe/gpu-busy",
           gpu_marker_path());
+}
+
+static void test_marker_format(void)
+{
+    static const char *p = "/tmp/ps5-hw-probe-gpu-busy-format";
+    static const char *log = "/tmp/ps5-hw-probe-gpu-busy-format.log";
+
+    (void)unlink(p);
+    (void)unlink(log);
+    gpu_marker_set_path(p);
+    probe_set_path(log);
+    CHECK(probe_open("gpu-test", "9.9.9") == 0,
+          "cannot open probe log %s", log);
+    CHECK(gpu_marker_write() == 0, "marker write failed");
+
+    /* The file must stay human-readable over FTP: named fields, one per line,
+     * plus the monotonic value the read path needs. */
+    CHECK(file_contains(p, "probe=gpu-test version=9.9.9"),
+          "marker missing probe/version identity");
+    CHECK(file_contains(p, "written=20"),
+          "marker missing a timestamp");
+    CHECK(file_contains(p, "boot_mono="),
+          "marker missing boot_mono");
+    CHECK(file_contains(p, "state=wedged"),
+          "marker missing state=wedged");
+
+    CHECK(probe_result(0, NULL) == 0, "cannot close probe log %s", log);
+    (void)unlink(p);
+    (void)unlink(log);
+}
+
+static void test_marker_tolerance(void)
+{
+    const long long stored = 100;
+    const long long tol = (long long)GPU_MARKER_BOOT_TOLERANCE_S;
+
+    CHECK(!gpu_marker_is_stale(stored, stored),
+          "current == stored must be the same boot");
+    CHECK(!gpu_marker_is_stale(stored, stored - tol),
+          "current == stored - tolerance must still be the same boot");
+    CHECK(!gpu_marker_is_stale(stored, stored + 1),
+          "current > stored must be the same boot");
+    CHECK(gpu_marker_is_stale(stored, stored - tol - 1),
+          "current below stored - tolerance must be a previous boot");
+    CHECK(!gpu_marker_is_stale(0, 0),
+          "a marker from boot second 0 is not stale in that boot");
+}
+
+static void test_marker_stale_previous_boot(void)
+{
+    static const char *p = "/tmp/ps5-hw-probe-gpu-busy-stale";
+    static const char *log = "/tmp/ps5-hw-probe-gpu-busy-stale.log";
+    long long stored = test_mono_now() + 1000;
+
+    (void)unlink(p);
+    (void)unlink(log);
+    gpu_marker_set_path(p);
+    probe_set_path(log);
+    CHECK(probe_open("gpu-test", "0.0.0") == 0,
+          "cannot open probe log %s", log);
+
+    /* A stored uptime beyond the current clock can only be an earlier boot. */
+    write_marker_with_mono(p, stored);
+    CHECK(gpu_marker_check() == GPU_MARKER_STALE,
+          "earlier-boot marker must be STALE");
+    CHECK(gpu_marker_present() == 0,
+          "stale marker must not refuse after it is cleared");
+    CHECK(access(p, F_OK) != 0,
+          "stale marker file must be removed");
+    CHECK(file_contains(log, "gpu-busy=stale stored_mono="),
+          "stale marker decision was not recorded");
+    CHECK(file_contains(log, "action=cleared"),
+          "stale marker record must say it was cleared");
+
+    CHECK(probe_result(0, NULL) == 0, "cannot close probe log %s", log);
+    (void)unlink(p);
+    (void)unlink(log);
+}
+
+static void test_marker_same_boot_refuses(void)
+{
+    static const char *p = "/tmp/ps5-hw-probe-gpu-busy-same-boot";
+    long long stored = test_mono_now();
+
+    (void)unlink(p);
+    gpu_marker_set_path(p);
+    write_marker_with_mono(p, stored);
+
+    CHECK(gpu_marker_check() == GPU_MARKER_WEDGED,
+          "same-boot marker must refuse");
+    CHECK(gpu_marker_present() == 1,
+          "same-boot marker must stay present");
+    CHECK(access(p, F_OK) == 0,
+          "same-boot marker must not be removed");
+
+    (void)unlink(p);
+}
+
+static void test_marker_missing_boot_mono_refuses(void)
+{
+    static const char *p = "/tmp/ps5-hw-probe-gpu-busy-no-mono";
+    static const char *old_log = "/tmp/ps5-hw-probe-gpu-busy-no-mono.log";
+
+    (void)unlink(p);
+    (void)unlink(old_log);
+    gpu_marker_set_path(p);
+    probe_set_path(old_log);
+    CHECK(probe_open("gpu-test", "0.0.0") == 0,
+          "cannot open probe log %s", old_log);
+
+    /* Choice: fail closed. A marker without a usable boot_mono cannot prove it
+     * came from a previous boot, so clearing it would weaken the same-boot
+     * refusal. It stays WEDGED and the operator gets the reboot-or-delete
+     * message. */
+    write_file(p, "probe=gpu-test version=0.0.0\nstate=wedged\n");
+    CHECK(gpu_marker_check() == GPU_MARKER_WEDGED,
+          "marker without boot_mono must refuse");
+    CHECK(access(p, F_OK) == 0,
+          "marker without boot_mono must not be removed");
+
+    write_file(p, "boot_mono=not-a-number\n");
+    CHECK(gpu_marker_check() == GPU_MARKER_WEDGED,
+          "unparseable boot_mono must refuse");
+    CHECK(access(p, F_OK) == 0,
+          "unparseable marker must not be removed");
+
+    CHECK(file_contains(old_log, "gpu-busy=unreadable"),
+          "unreadable marker refusal was not recorded");
+
+    CHECK(probe_result(0, NULL) == 0, "cannot close probe log %s", old_log);
+    (void)unlink(p);
+    (void)unlink(old_log);
 }
 
 static void test_marker_lifecycle(void)
@@ -815,6 +973,11 @@ int main(void)
     test_ladder_max();
     test_ladder_respects_capacity();
     test_marker_default_path();
+    test_marker_format();
+    test_marker_tolerance();
+    test_marker_stale_previous_boot();
+    test_marker_same_boot_refuses();
+    test_marker_missing_boot_mono_refuses();
     test_marker_lifecycle();
     test_marker_empty_not_present();
 

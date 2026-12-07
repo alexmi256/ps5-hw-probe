@@ -141,18 +141,62 @@ size_t gpu_ladder_plan(size_t requested_mib, size_t *sizes, size_t capacity);
 
 /*
  * The busy marker lives at /data/ps5-hw-probe/gpu-busy, alongside the config
- * files. gpu_marker_present() returns 1 when the marker exists and is
- * non-empty — a previous run wedged and failed to clear it — and 0 otherwise.
- * gpu_marker_write() creates (or truncates) it before the first AGC call.
- * gpu_marker_clear() removes it after a clean teardown; it returns 0 when the
- * marker is gone afterwards (an already-absent marker is success).
+ * files. It is deliberately a plain, human-readable key=value file an operator
+ * can fetch over FTP and read:
+ *
+ *   probe=<payload name> version=<payload version>
+ *   written=<UTC timestamp, YYYY-MM-DDTHH:MM:SSZ>
+ *   boot_mono=<CLOCK_MONOTONIC seconds when the marker was written>
+ *   state=wedged
+ *
+ * Unknown lines are ignored; boot_mono is the only field read back.
+ *
+ * CLOCK_MONOTONIC resets at boot, so a marker whose stored boot_mono is more
+ * than GPU_MARKER_BOOT_TOLERANCE_S ahead of the current monotonic clock cannot
+ * have been written in this boot: it is stale, from an earlier boot. The
+ * tolerance absorbs two things that can make a same-boot reading look a little
+ * old: the clock's granularity (a coarse CLOCK_MONOTONIC may advance in ticks
+ * rather than seconds) and the marker being written while the payload starts.
+ * NTP cannot move CLOCK_MONOTONIC, so a wall-clock step is not a factor.
+ *
+ * gpu_marker_check() is the read path a payload uses. It returns WEDGED for a
+ * same-boot marker (refuse), and STALE for an earlier-boot marker after
+ * recording "gpu-busy=stale stored_mono=<n> current_mono=<n> action=cleared"
+ * and removing it. A marker that exists but has no parseable boot_mono (an old
+ * format, a truncated write or hand-edited file) is treated as WEDGED: it
+ * cannot prove a reboot, and clearing it could defeat the same-boot refusal.
+ * An absent or empty file is ABSENT, matching the old contract.
+ *
+ * gpu_marker_write() creates (or truncates) the marker before the first AGC
+ * call. gpu_marker_clear() removes it after a clean teardown; it returns 0 when
+ * the marker is gone afterwards (an already-absent marker is success).
+ *
+ * gpu_marker_present() is the pre-boot-identity convenience wrapper: it returns
+ * 1 only when gpu_marker_check() says WEDGED, so callers that only need the
+ * boolean still get the stale-marker handling.
  *
  * gpu_marker_set_path() overrides the path for the host test suite only; a
  * payload uses the fixed /data path. Call before any marker function; the path
  * string must remain valid for the duration of the process.
  */
+#ifndef GPU_MARKER_BOOT_TOLERANCE_S
+#define GPU_MARKER_BOOT_TOLERANCE_S 5
+#endif
+
+typedef enum {
+    GPU_MARKER_ABSENT = 0, /* no marker, or an empty one */
+    GPU_MARKER_WEDGED = 1, /* same-boot marker: refuse and tell the operator */
+    GPU_MARKER_STALE = 2   /* earlier-boot marker: recorded, cleared, continue */
+} gpu_marker_state;
+
+/* Pure boot-identity decision; exposed so the host tests can pin the boundary
+ * exactly. True when `current_mono_s` is below `stored_mono_s` by more than the
+ * tolerance, i.e. the stored value is from an earlier boot. */
+int gpu_marker_is_stale(long long stored_mono_s, long long current_mono_s);
+
 void gpu_marker_set_path(const char *path);
 const char *gpu_marker_path(void);
+gpu_marker_state gpu_marker_check(void);
 int gpu_marker_present(void);
 int gpu_marker_write(void);
 int gpu_marker_clear(void);
