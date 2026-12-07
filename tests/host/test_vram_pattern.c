@@ -356,6 +356,79 @@ static void test_dispatch_groups(void)
 
 /* ---- soak schedule ---- */
 
+static void test_coverage_and_region_summary(void)
+{
+    vram_summary s;
+    char line[512];
+
+    CHECK(vram_coverage_mib(0, 32) == 0, "zero regions covered bytes");
+    CHECK(vram_coverage_mib(1, 32) == 32, "one 32 MiB region not 32 MiB");
+    CHECK(vram_coverage_mib(8, 32) == 256, "8 x 32 MiB is not 256 MiB");
+    CHECK(vram_coverage_mib(16, 64) == 1024, "16 x 64 MiB is not 1024 MiB");
+
+    memset(&s, 0, sizeof s);
+    s.regions_requested = 8;
+    s.regions_obtained = 5;
+    s.covered_mib = vram_coverage_mib(s.regions_obtained, 32);
+    s.size_mib = 32;
+    s.dispatches = 80;
+    s.completed = 80;
+    s.groups = 8192;
+    s.log_every = 60;
+
+    CHECK(vram_format_summary(line, sizeof line, &s) > 0,
+          "vram summary formatting failed");
+    CHECK(strstr(line, "regions=5/8") != NULL,
+          "summary lost the region count: %s", line);
+    CHECK(strstr(line, "coverage_mib=160") != NULL,
+          "summary lost coverage_mib: %s", line);
+    /* The VRAM total is unknown to a payload: no invented percentage. */
+    CHECK(strstr(line, "coverage_pct") == NULL,
+          "summary invented a VRAM coverage percentage: %s", line);
+
+    /* A run that obtained no region still states coverage_mib=0. */
+    memset(&s, 0, sizeof s);
+    s.regions_requested = 4;
+    s.size_mib = 64;
+    CHECK(vram_format_summary(line, sizeof line, &s) > 0,
+          "zero-region summary formatting failed");
+    CHECK(strstr(line, "coverage_mib=0") != NULL,
+          "zero-region summary lost coverage_mib: %s", line);
+
+    CHECK(vram_format_region(line, sizeof line, 3, 0x80020023u, 0, 0, 0) > 0,
+          "region formatting failed");
+    CHECK(strstr(line, "region=3") != NULL &&
+              strstr(line, "alloc=0x80020023") != NULL &&
+              strstr(line, "obtained_mib=0") != NULL,
+          "region record lost its refusal code: %s", line);
+}
+
+static void test_multi_region_schedule(void)
+{
+    vram_soak_config cfg;
+    vram_soak_state state;
+    unsigned i;
+
+    memset(&cfg, 0, sizeof cfg);
+    cfg.seconds = 0;
+    cfg.regions = 3;
+    cfg.dispatches = 2; /* two rounds = 6 submissions */
+    cfg.tick_s = 60;
+    cfg.verify_every = 1;
+
+    vram_soak_init(&state, &cfg, 0);
+    for (i = 1; i <= 5; i++) {
+        vram_soak_note_dispatch(&state, 4u);
+        CHECK(!vram_soak_done(&state, &cfg, 0),
+              "single pass ended after %u of 6 submissions", i);
+    }
+    vram_soak_note_dispatch(&state, 4u);
+    CHECK(vram_soak_done(&state, &cfg, 0),
+          "single pass did not end after 2 rounds x 3 regions");
+    CHECK(state.dispatches == 6u, "ran %llu dispatches, want 6",
+          (unsigned long long)state.dispatches);
+}
+
 static void test_tick_schedule(void)
 {
     vram_soak_config cfg;
@@ -482,6 +555,7 @@ static void test_config_defaults(void)
     CHECK(cfg.requested_size_mib == 1u,
           "default requested_size_mib %llu, want 1",
           (unsigned long long)cfg.requested_size_mib);
+    CHECK(cfg.regions == 1u, "default regions %u, want 1", cfg.regions);
     CHECK(cfg.dispatches == 1u, "default dispatches %u, want 1",
           cfg.dispatches);
     CHECK(cfg.seconds == 0u, "default seconds %u, want 0 (single pass)",
@@ -510,6 +584,9 @@ static void test_config_parse(void)
     CHECK(vram_config_parse_line(&cfg, "size_mib=16", strlen("size_mib=16")) ==
               0,
           "size_mib=16 rejected");
+    CHECK(vram_config_parse_line(&cfg, "regions=8",
+                                 strlen("regions=8")) == 0,
+          "regions=8 rejected");
     CHECK(vram_config_parse_line(&cfg, "dispatches=8",
                                  strlen("dispatches=8")) == 0,
           "dispatches=8 rejected");
@@ -544,6 +621,7 @@ static void test_config_parse(void)
     CHECK(cfg.requested_size_mib == 16u,
           "requested_size_mib %llu, want 16",
           (unsigned long long)cfg.requested_size_mib);
+    CHECK(cfg.regions == 8u, "regions %u, want 8", cfg.regions);
     CHECK(cfg.dispatches == 8u, "dispatches %u, want 8", cfg.dispatches);
     CHECK(cfg.seconds == 3600u, "seconds %u, want 3600", cfg.seconds);
     CHECK(cfg.tick_s == 300u, "tick_s %u, want 300", cfg.tick_s);
@@ -605,6 +683,25 @@ static void test_config_clamp_and_reject(void)
           "size_mib huge lost the requested value");
     CHECK(cfg.requested_size_mib > VRAM_CONFIG_CASTATION_TIMEOUT_MIB,
           "a huge request is not above the 32 MiB timeout threshold");
+
+    vram_config_init(&cfg);
+    CHECK(vram_config_parse_line(&cfg, "regions=0", strlen("regions=0")) == 0,
+          "regions=0 rejected");
+    CHECK(cfg.regions == VRAM_CONFIG_REGIONS_MIN,
+          "regions=0 not clamped to min");
+
+    vram_config_init(&cfg);
+    CHECK(vram_config_parse_line(&cfg, "regions=999",
+                                 strlen("regions=999")) == 0,
+          "regions huge rejected");
+    CHECK(cfg.regions == VRAM_CONFIG_REGIONS_MAX,
+          "regions huge not clamped to max");
+
+    vram_config_init(&cfg);
+    CHECK(vram_config_parse_line(&cfg, "regions=octuple",
+                                 strlen("regions=octuple")) == -1,
+          "garbage regions not rejected");
+    CHECK(cfg.regions == 1u, "garbage changed regions to %u", cfg.regions);
 
     vram_config_init(&cfg);
     CHECK(vram_config_parse_line(&cfg, "dispatches=0",
@@ -770,6 +867,8 @@ int main(void)
     test_verify_histogram();
     test_verify_trailing_partial_word();
     test_dispatch_groups();
+    test_coverage_and_region_summary();
+    test_multi_region_schedule();
     test_tick_schedule();
     test_verify_schedule();
     test_zero_seconds_is_one_pass();

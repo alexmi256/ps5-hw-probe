@@ -8,9 +8,12 @@
 
 #include "soak.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+#include "../../../common/coverage.h"
 
 /*
  * Rolling verification lag, in blocks: while the write cursor advances block by
@@ -151,7 +154,8 @@ typedef struct {
     uint64_t next_tick_us;
     uint64_t tick_interval_us;
     pattern_id pattern;
-    soak_result *result;
+    soak_result *result; /* segment currently being swept */
+    soak_result *total;  /* aggregate across every segment */
 } run_ctx;
 
 static size_t block_len(size_t len, size_t block_idx)
@@ -166,7 +170,7 @@ static size_t block_len(size_t len, size_t block_idx)
 
 static int stop_now(const run_ctx *c)
 {
-    return c->result->mismatches >= SOAK_MAX_MISMATCHES ||
+    return c->total->mismatches >= SOAK_MAX_MISMATCHES ||
            monotonic_us() - c->start_us >= c->deadline_us;
 }
 
@@ -180,7 +184,7 @@ static void maybe_tick(run_ctx *c)
     now = monotonic_us();
     while (now >= c->next_tick_us) {
         c->opts->tick(c->opts->tick_ctx, now - c->start_us,
-                      c->result->bytes_written, c->result->mismatches);
+                      c->total->bytes_written, c->total->mismatches);
         c->next_tick_us += c->tick_interval_us;
     }
 }
@@ -194,12 +198,13 @@ static void write_one(run_ctx *c, void *buf, size_t len, size_t block_idx)
     }
     soak_write_block(buf, len, block_idx, c->seed, c->pattern);
     c->result->bytes_written += n;
+    c->total->bytes_written += n;
 }
 
 static void verify_one(run_ctx *c, void *buf, size_t len, size_t block_idx)
 {
     pattern_mismatch local[SOAK_MAX_DETAIL];
-    size_t cap = SOAK_MAX_DETAIL - c->result->detail_count;
+    size_t cap = SOAK_MAX_DETAIL - c->total->detail_count;
     size_t n = block_len(len, block_idx);
     size_t bad;
     size_t i;
@@ -212,15 +217,20 @@ static void verify_one(run_ctx *c, void *buf, size_t len, size_t block_idx)
     }
     bad = soak_verify_block(buf, len, block_idx, c->seed, c->pattern, local, cap);
     c->result->bytes_verified += n;
+    c->total->bytes_verified += n;
     if (bad == 0) {
         return;
     }
     if (c->result->mismatches == 0) {
         c->result->first_error_us = monotonic_us() - c->start_us;
     }
+    if (c->total->mismatches == 0) {
+        c->total->first_error_us = monotonic_us() - c->start_us;
+    }
     c->result->mismatches += bad;
+    c->total->mismatches += bad;
     for (i = 0; i < bad && i < cap; i++) {
-        c->result->detail[c->result->detail_count++] = local[i];
+        c->total->detail[c->total->detail_count++] = local[i];
     }
 }
 
@@ -290,16 +300,49 @@ static void pattern_pass(run_ctx *c, void *buf, size_t len, size_t nblocks,
     }
 }
 
-int soak_run(void *buf, size_t len, soak_mode mode, uint64_t seed,
-             const soak_options *opts, soak_result *result)
+static void result_reset(soak_result *r)
+{
+    memset(r, 0, sizeof *r);
+    r->first_error_us = UINT64_MAX;
+}
+
+int soak_run_segments(void *const *bufs, const size_t *lens, size_t count,
+                      soak_mode mode, uint64_t seed,
+                      const soak_options *opts, soak_result *total,
+                      soak_result *per_segment)
 {
     run_ctx ctx;
-    size_t nblocks = soak_block_count(len);
+    soak_result aggregate;
+    size_t max_blocks = 0;
     size_t *order = NULL;
     uint64_t sweep = 0;
+    uint64_t round = 0;
+    size_t s;
 
-    memset(result, 0, sizeof *result);
-    result->first_error_us = UINT64_MAX;
+    if (count > SOAK_MAX_SEGMENTS || (count != 0 && (bufs == NULL || lens == NULL))) {
+        return -1;
+    }
+    if (total == NULL) {
+        return -1;
+    }
+    result_reset(total);
+    if (count == 0) {
+        return 0;
+    }
+    if (per_segment == NULL) {
+        return -1;
+    }
+
+    result_reset(&aggregate);
+    for (s = 0; s < count; s++) {
+        size_t nblocks;
+
+        result_reset(&per_segment[s]);
+        nblocks = soak_block_count(lens[s]);
+        if (nblocks > max_blocks) {
+            max_blocks = nblocks;
+        }
+    }
 
     memset(&ctx, 0, sizeof ctx);
     ctx.opts = opts;
@@ -309,10 +352,10 @@ int soak_run(void *buf, size_t len, soak_mode mode, uint64_t seed,
     ctx.tick_interval_us = (opts != NULL && opts->tick_interval_us != 0)
                                ? opts->tick_interval_us
                                : 1000000ULL;
-    ctx.result = result;
+    ctx.total = &aggregate;
 
     if (mode == SOAK_MODE_RANDOM || mode == SOAK_MODE_MIXED) {
-        order = malloc((nblocks != 0 ? nblocks : 1) * sizeof *order);
+        order = malloc((max_blocks != 0 ? max_blocks : 1) * sizeof *order);
         if (order == NULL) {
             return -1;
         }
@@ -323,35 +366,164 @@ int soak_run(void *buf, size_t len, soak_mode mode, uint64_t seed,
 
     while (!stop_now(&ctx)) {
         if (mode == SOAK_MODE_SEQUENTIAL) {
-            sequential_sweep(&ctx, buf, len, nblocks);
+            for (s = 0; s < count && !stop_now(&ctx); s++) {
+                ctx.result = &per_segment[s];
+                sequential_sweep(&ctx, bufs[s], lens[s],
+                                 soak_block_count(lens[s]));
+            }
         } else if (mode == SOAK_MODE_RANDOM) {
-            random_sweep(&ctx, buf, len, nblocks, order, sweep);
+            for (s = 0; s < count && !stop_now(&ctx); s++) {
+                ctx.result = &per_segment[s];
+                random_sweep(&ctx, bufs[s], lens[s],
+                             soak_block_count(lens[s]), order, sweep + s);
+            }
         } else if (mode == SOAK_MODE_ALL) {
-            pattern_pass(&ctx, buf, len, nblocks,
-                         (pattern_id)(ctx.result->passes % PATTERN_COUNT));
-            /* Only a pass that ran to completion counts: a pass the deadline cut
-             * short is not a "full pass". stop_now() is false only when the pass
-             * wrote and verified every block without exhausting the deadline or
-             * the mismatch budget. */
-            if (!stop_now(&ctx)) {
-                pattern_id id =
-                    (pattern_id)(ctx.result->passes % PATTERN_COUNT);
+            const pattern_id pattern = (pattern_id)(round % PATTERN_COUNT);
 
-                ctx.result->passes++;
-                if (ctx.opts != NULL && ctx.opts->on_pass != NULL) {
-                    ctx.opts->on_pass(ctx.opts->pass_ctx, ctx.result->passes,
-                                      id);
+            for (s = 0; s < count && !stop_now(&ctx); s++) {
+                ctx.result = &per_segment[s];
+                pattern_pass(&ctx, bufs[s], lens[s],
+                             soak_block_count(lens[s]), pattern);
+                /* Only a pass that ran to completion counts. */
+                if (!stop_now(&ctx)) {
+                    per_segment[s].passes++;
+                    aggregate.passes++;
+                    if (ctx.opts != NULL && ctx.opts->on_pass != NULL) {
+                        ctx.opts->on_pass(ctx.opts->pass_ctx, s,
+                                          per_segment[s].passes, pattern);
+                    }
                 }
             }
-        } else if ((sweep & 1u) == 0) {
-            sequential_sweep(&ctx, buf, len, nblocks);
+            round++;
         } else {
-            random_sweep(&ctx, buf, len, nblocks, order, sweep);
+            for (s = 0; s < count && !stop_now(&ctx); s++) {
+                size_t seg_blocks = soak_block_count(lens[s]);
+
+                ctx.result = &per_segment[s];
+                if ((sweep & 1u) == 0) {
+                    sequential_sweep(&ctx, bufs[s], lens[s], seg_blocks);
+                } else {
+                    random_sweep(&ctx, bufs[s], lens[s], seg_blocks, order,
+                                 sweep + s);
+                }
+            }
         }
         sweep++;
     }
 
-    result->elapsed_us = monotonic_us() - ctx.start_us;
+    aggregate.elapsed_us = monotonic_us() - ctx.start_us;
+    *total = aggregate;
     free(order);
     return 0;
+}
+
+int soak_run(void *buf, size_t len, soak_mode mode, uint64_t seed,
+             const soak_options *opts, soak_result *result)
+{
+    soak_result aggregate;
+    int rc;
+
+    if (result == NULL) {
+        return -1;
+    }
+    rc = soak_run_segments(&buf, &len, 1, mode, seed, opts, &aggregate, result);
+    if (rc == 0) {
+        *result = aggregate;
+    }
+    return rc;
+}
+
+size_t soak_offset_mib(size_t segment_mib, unsigned run_index,
+                       size_t offset_step_mib)
+{
+    uint64_t requested;
+    size_t max_offset;
+
+    if (segment_mib >= SOAK_ALLOC_MAX_MIB) {
+        return 0;
+    }
+    max_offset = SOAK_ALLOC_MAX_MIB - segment_mib;
+    if (max_offset > SOAK_OFFSET_MAX_MIB) {
+        max_offset = SOAK_OFFSET_MAX_MIB;
+    }
+    if (run_index == 0 || offset_step_mib == 0) {
+        return 0;
+    }
+    requested = (uint64_t)run_index * (uint64_t)offset_step_mib;
+    if (requested > max_offset) {
+        requested = max_offset;
+    }
+    return (size_t)requested;
+}
+
+size_t soak_segment_alloc_mib(size_t segment_mib, size_t offset_mib)
+{
+    if (segment_mib > SOAK_ALLOC_MAX_MIB - offset_mib) {
+        return SOAK_ALLOC_MAX_MIB;
+    }
+    return segment_mib + offset_mib;
+}
+
+size_t soak_offset_used(size_t rotated_mib, int alloc_ok)
+{
+    return alloc_ok ? rotated_mib : 0;
+}
+
+int soak_format_summary(char *buf, size_t cap, const soak_summary *s)
+{
+    char coverage[96];
+    int cov;
+    int n;
+
+    if (buf == NULL || cap == 0 || s == NULL) {
+        return -1;
+    }
+    cov = coverage_format(coverage, sizeof coverage, s->obtained_mib,
+                          COVERAGE_RAM_TOTAL_MIB);
+    if (cov < 0) {
+        return -1;
+    }
+    n = snprintf(buf, cap,
+                 "soak=mode=%s bytes=%llu verified=%llu seconds=%llu "
+                 "throughput_mib_s=%llu pass=%llu segments=%lu/%lu "
+                 "requested_mib=%llu obtained_mib=%llu %s",
+                 soak_mode_name(s->mode), (unsigned long long)s->bytes_written,
+                 (unsigned long long)s->bytes_verified,
+                 (unsigned long long)s->seconds,
+                 (unsigned long long)s->throughput_mib_s,
+                 (unsigned long long)s->passes,
+                 (unsigned long)s->segments_obtained,
+                 (unsigned long)s->segments_requested,
+                 (unsigned long long)s->requested_mib,
+                 (unsigned long long)s->obtained_mib, coverage);
+    if (n < 0 || (size_t)n >= cap) {
+        return -1;
+    }
+    return n;
+}
+
+int soak_format_segment(char *buf, size_t cap, size_t index, unsigned alloc_rc,
+                        uint64_t obtained_mib, uint64_t offset_mib,
+                        const soak_result *r)
+{
+    int n;
+
+    if (buf == NULL || cap == 0 || r == NULL) {
+        return -1;
+    }
+    n = snprintf(buf, cap,
+                 "segment=%lu alloc=0x%08x obtained_mib=%llu "
+                 "offset_used_mib=%llu bytes=%llu verified=%llu "
+                 "mismatches=%llu pass=%llu",
+                 (unsigned long)index, alloc_rc,
+                 (unsigned long long)obtained_mib,
+                 (unsigned long long)offset_mib,
+                 (unsigned long long)r->bytes_written,
+                 (unsigned long long)r->bytes_verified,
+                 (unsigned long long)r->mismatches,
+                 (unsigned long long)r->passes);
+    if (n < 0 || (size_t)n >= cap) {
+        return -1;
+    }
+    return n;
 }

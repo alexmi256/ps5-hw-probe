@@ -42,17 +42,17 @@ out/test_ram_pattern: tests/host/test_ram_pattern.c payloads/ram-pattern/src/con
 	@mkdir -p out
 	$(HOST_CC) $(HOST_CFLAGS) -o $@ tests/host/test_ram_pattern.c payloads/ram-pattern/src/config.c
 
-out/test_ram_soak: tests/host/test_ram_soak.c payloads/ram-soak/src/soak.c payloads/ram-soak/src/soak.h payloads/ram-soak/src/config.c payloads/ram-soak/src/config.h common/patterns.c common/patterns.h
+out/test_ram_soak: tests/host/test_ram_soak.c payloads/ram-soak/src/soak.c payloads/ram-soak/src/soak.h payloads/ram-soak/src/config.c payloads/ram-soak/src/config.h common/patterns.c common/patterns.h common/coverage.c common/coverage.h
 	@mkdir -p out
-	$(HOST_CC) $(HOST_CFLAGS) -o $@ tests/host/test_ram_soak.c payloads/ram-soak/src/soak.c payloads/ram-soak/src/config.c common/patterns.c
+	$(HOST_CC) $(HOST_CFLAGS) -o $@ tests/host/test_ram_soak.c payloads/ram-soak/src/soak.c payloads/ram-soak/src/config.c common/patterns.c common/coverage.c
 
 out/test_gpu_smoke: tests/host/test_gpu_smoke.c payloads/gpu-smoke/src/config.c payloads/gpu-smoke/src/config.h common/gpu-strategy.c common/gpu-strategy.h common/gpu.h common/probe.c common/probe.h
 	@mkdir -p out
 	$(HOST_CC) $(HOST_CFLAGS) -o $@ tests/host/test_gpu_smoke.c payloads/gpu-smoke/src/config.c common/gpu-strategy.c common/probe.c -ldl
 
-out/test_vram_pattern: tests/host/test_vram_pattern.c payloads/vram-pattern/src/vram.c payloads/vram-pattern/src/vram.h payloads/vram-pattern/src/soak.c payloads/vram-pattern/src/soak.h payloads/vram-pattern/src/config.c payloads/vram-pattern/src/config.h common/patterns.c common/patterns.h
+out/test_vram_pattern: tests/host/test_vram_pattern.c payloads/vram-pattern/src/vram.c payloads/vram-pattern/src/vram.h payloads/vram-pattern/src/soak.c payloads/vram-pattern/src/soak.h payloads/vram-pattern/src/config.c payloads/vram-pattern/src/config.h common/patterns.c common/patterns.h common/coverage.c common/coverage.h
 	@mkdir -p out
-	$(HOST_CC) $(HOST_CFLAGS) -o $@ tests/host/test_vram_pattern.c payloads/vram-pattern/src/vram.c payloads/vram-pattern/src/soak.c payloads/vram-pattern/src/config.c common/patterns.c
+	$(HOST_CC) $(HOST_CFLAGS) -o $@ tests/host/test_vram_pattern.c payloads/vram-pattern/src/vram.c payloads/vram-pattern/src/soak.c payloads/vram-pattern/src/config.c common/patterns.c common/coverage.c
 
 out/test_vram_frame_soak: tests/host/test_vram_frame_soak.c payloads/vram-frame-soak/src/config.c payloads/vram-frame-soak/src/config.h payloads/vram-frame-soak/src/frame.c payloads/vram-frame-soak/src/frame.h
 	@mkdir -p out

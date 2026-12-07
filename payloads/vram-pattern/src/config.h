@@ -34,6 +34,8 @@
 /* Clamp bounds. A value outside these is pulled back to the boundary. */
 #define VRAM_CONFIG_SIZE_MIB_MIN 1u
 #define VRAM_CONFIG_SIZE_MIB_MAX 64u
+#define VRAM_CONFIG_REGIONS_MIN 1u
+#define VRAM_CONFIG_REGIONS_MAX 16u
 #define VRAM_CONFIG_DISPATCHES_MIN 1u
 #define VRAM_CONFIG_DISPATCHES_MAX 8u
 #define VRAM_CONFIG_SECONDS_MIN 0u
@@ -59,6 +61,7 @@
 
 /* Defaults, applied when the file is absent or a key is missing. */
 #define VRAM_CONFIG_DEFAULT_SIZE_MIB 1u
+#define VRAM_CONFIG_DEFAULT_REGIONS 1u
 #define VRAM_CONFIG_DEFAULT_DISPATCHES 1u
 #define VRAM_CONFIG_DEFAULT_SECONDS 0u
 #define VRAM_CONFIG_DEFAULT_TICK_S 60u
@@ -80,6 +83,7 @@
 typedef struct {
     uint64_t requested_size_mib; /* size_mib as written, before clamping */
     size_t size_mib;         /* effective allocation request, MiB */
+    unsigned regions;        /* separate allocations per round, 1..16 */
     unsigned dispatches;     /* submissions in a single pass (seconds == 0) */
     unsigned seconds;        /* soak duration, s; 0 = single pass */
     unsigned tick_s;         /* seconds between tick records */
@@ -104,7 +108,8 @@ void vram_config_init(vram_config *cfg);
  *      field is left unchanged.
  *
  * size_mib is kept as requested_size_mib and clamped to
- * [VRAM_CONFIG_SIZE_MIB_MIN, VRAM_CONFIG_SIZE_MIB_MAX]; dispatches to
+ * [VRAM_CONFIG_SIZE_MIB_MIN, VRAM_CONFIG_SIZE_MIB_MAX]; regions to
+ * [VRAM_CONFIG_REGIONS_MIN, VRAM_CONFIG_REGIONS_MAX]; dispatches to
  * [VRAM_CONFIG_DISPATCHES_MIN, VRAM_CONFIG_DISPATCHES_MAX]; seconds to
  * [VRAM_CONFIG_SECONDS_MIN, VRAM_CONFIG_SECONDS_MAX] (0 means single pass);
  * tick_s to [VRAM_CONFIG_TICK_S_MIN, VRAM_CONFIG_TICK_S_MAX]; verify_every to

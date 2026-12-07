@@ -95,15 +95,42 @@ static int parse_log_mode(const char *s, const char *end, probe_log_mode *out)
     return -1;
 }
 
-static size_t clamp_size_mib(unsigned long long v)
+static size_t clamp_segments(unsigned long long v)
 {
-    if (v < SOAK_CONFIG_SIZE_MIB_MIN) {
-        return SOAK_CONFIG_SIZE_MIB_MIN;
+    if (v < SOAK_CONFIG_SEGMENTS_MIN) {
+        return SOAK_CONFIG_SEGMENTS_MIN;
     }
-    if (v > SOAK_CONFIG_SIZE_MIB_MAX) {
-        return SOAK_CONFIG_SIZE_MIB_MAX;
+    if (v > SOAK_CONFIG_SEGMENTS_MAX) {
+        return SOAK_CONFIG_SEGMENTS_MAX;
     }
     return (size_t)v;
+}
+
+static size_t clamp_segment_mib(unsigned long long v)
+{
+    if (v < SOAK_CONFIG_SEGMENT_MIB_MIN) {
+        return SOAK_CONFIG_SEGMENT_MIB_MIN;
+    }
+    if (v > SOAK_CONFIG_SEGMENT_MIB_MAX) {
+        return SOAK_CONFIG_SEGMENT_MIB_MAX;
+    }
+    return (size_t)v;
+}
+
+static size_t clamp_offset_step_mib(unsigned long long v)
+{
+    if (v > SOAK_CONFIG_OFFSET_STEP_MIB_MAX) {
+        return SOAK_CONFIG_OFFSET_STEP_MIB_MAX;
+    }
+    return (size_t)v;
+}
+
+static unsigned clamp_run_index(unsigned long long v)
+{
+    if (v > SOAK_CONFIG_RUN_INDEX_MAX) {
+        return SOAK_CONFIG_RUN_INDEX_MAX;
+    }
+    return (unsigned)v;
 }
 
 static unsigned clamp_seconds(unsigned long long v)
@@ -130,7 +157,10 @@ static unsigned clamp_tick_s(unsigned long long v)
 
 void soak_config_init(soak_config *cfg)
 {
-    cfg->size_mib = SOAK_CONFIG_DEFAULT_SIZE_MIB;
+    cfg->segments = SOAK_CONFIG_DEFAULT_SEGMENTS;
+    cfg->segment_mib = SOAK_CONFIG_DEFAULT_SEGMENT_MIB;
+    cfg->offset_step_mib = SOAK_CONFIG_DEFAULT_OFFSET_STEP_MIB;
+    cfg->run_index = SOAK_CONFIG_DEFAULT_RUN_INDEX;
     cfg->seconds = SOAK_CONFIG_DEFAULT_SECONDS;
     cfg->mode = SOAK_CONFIG_DEFAULT_MODE;
     cfg->tick_s = SOAK_CONFIG_DEFAULT_TICK_S;
@@ -162,11 +192,40 @@ int soak_config_parse_line(soak_config *cfg, const char *line, size_t len)
     val = trim_left(eq + 1, end);
     val_end = trim_right(val, end);
 
+    if (key_matches(p, key_end, "segments")) {
+        if (parse_unsigned(val, val_end, &v) != 0) {
+            return -1;
+        }
+        cfg->segments = clamp_segments(v);
+        return 0;
+    }
+    if (key_matches(p, key_end, "segment_mib")) {
+        if (parse_unsigned(val, val_end, &v) != 0) {
+            return -1;
+        }
+        cfg->segment_mib = clamp_segment_mib(v);
+        return 0;
+    }
+    /* Deprecated spelling kept so pre-#56 profiles keep working. */
     if (key_matches(p, key_end, "size_mib")) {
         if (parse_unsigned(val, val_end, &v) != 0) {
             return -1;
         }
-        cfg->size_mib = clamp_size_mib(v);
+        cfg->segment_mib = clamp_segment_mib(v);
+        return 0;
+    }
+    if (key_matches(p, key_end, "offset_step_mib")) {
+        if (parse_unsigned(val, val_end, &v) != 0) {
+            return -1;
+        }
+        cfg->offset_step_mib = clamp_offset_step_mib(v);
+        return 0;
+    }
+    if (key_matches(p, key_end, "run_index")) {
+        if (parse_unsigned(val, val_end, &v) != 0) {
+            return -1;
+        }
+        cfg->run_index = clamp_run_index(v);
         return 0;
     }
     if (key_matches(p, key_end, "seconds")) {

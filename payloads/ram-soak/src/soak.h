@@ -19,6 +19,15 @@
  * time in a shuffled order — the access pattern a GPU's texture reads stress. */
 #define SOAK_BLOCK_BYTES 4096u
 
+/* Segment count ceiling, matching SOAK_CONFIG_SEGMENTS_MAX. */
+#define SOAK_MAX_SEGMENTS 8u
+
+/* The largest region one allocation may request (segment + rotation prefix). */
+#define SOAK_ALLOC_MAX_MIB 8192u
+
+/* Per-run rotation offset ceiling. */
+#define SOAK_OFFSET_MAX_MIB 4096u
+
 /* Stop early once this many mismatched words have been seen: a memory that is
  * failing should not be hammered indefinitely, and the verdict does not get
  * more informative past a few hundred bad words. */
@@ -70,8 +79,10 @@ typedef void (*soak_tick)(void *ctx, uint64_t elapsed_us, uint64_t bytes_written
                           uint64_t mismatches);
 
 /* Invoked as each full pass completes in SOAK_MODE_ALL, with the 1-based pass
- * number and the pattern that pass used. May be NULL. */
-typedef void (*soak_pass)(void *ctx, uint64_t pass, pattern_id pattern);
+ * number, the segment it covered, and the pattern that pass used. May be
+ * NULL. */
+typedef void (*soak_pass)(void *ctx, size_t segment, uint64_t pass,
+                          pattern_id pattern);
 
 typedef struct {
     uint64_t deadline_us;         /* run until this many monotonic us elapse */
@@ -116,5 +127,78 @@ size_t soak_verify_block(const void *buf, size_t len, size_t block_idx,
  */
 int soak_run(void *buf, size_t len, soak_mode mode, uint64_t seed,
              const soak_options *opts, soak_result *result);
+
+/*
+ * Run the same modes across `count` allocated regions under one shared
+ * deadline (issue #56). A run stops when the deadline is reached or the
+ * aggregate mismatch budget is spent; no segment gets its own extended
+ * deadline, so total written traffic stays bounded by `opts->deadline_us`.
+ *
+ * `per_segment` receives one result per region (bytes, mismatches, passes,
+ * first error). `total` receives the aggregate; its detail[] holds the first
+ * SOAK_MAX_DETAIL mismatches across all regions, and its `passes` is the sum
+ * of the per-segment completed passes. The pattern cycle in SOAK_MODE_ALL is
+ * shared: every region runs pattern `round % PATTERN_COUNT` in a round, so all
+ * regions see all four patterns.
+ *
+ * Returns 0 on success, -1 if the random sweep order could not be allocated.
+ * `count` must be 1..SOAK_MAX_SEGMENTS; a count of 0 is a no-op that returns
+ * 0 with zeroed results.
+ */
+int soak_run_segments(void *const *bufs, const size_t *lens, size_t count,
+                      soak_mode mode, uint64_t seed,
+                      const soak_options *opts, soak_result *total,
+                      soak_result *per_segment);
+
+/*
+ * The rotation offset a run should use, in MiB, from the configured segment
+ * size, run index and per-run step. The result is clamped so that
+ * `segment_mib + offset` never exceeds SOAK_ALLOC_MAX_MIB and the offset
+ * itself never exceeds SOAK_CONFIG_OFFSET_STEP_MIB_MAX. A step or index of 0
+ * yields 0; a segment already at SOAK_ALLOC_MAX_MIB cannot be rotated.
+ */
+size_t soak_offset_mib(size_t segment_mib, unsigned run_index,
+                       size_t offset_step_mib);
+
+/* Bytes to request for one segment, including the rotation prefix. */
+size_t soak_segment_alloc_mib(size_t segment_mib, size_t offset_mib);
+
+/*
+ * The offset a segment actually used. A rotated allocation that was refused
+ * (`alloc_ok == 0`) falls back to 0, so the run still covers something and the
+ * transcript can say the rotation was lost.
+ */
+size_t soak_offset_used(size_t rotated_mib, int alloc_ok);
+
+/* Aggregate summary for one run (the `soak=` record). */
+typedef struct {
+    soak_mode mode;
+    uint64_t bytes_written;
+    uint64_t bytes_verified;
+    uint64_t seconds;
+    uint64_t throughput_mib_s;
+    uint64_t passes;
+    size_t segments_requested;
+    size_t segments_obtained;
+    uint64_t requested_mib;
+    uint64_t obtained_mib;
+} soak_summary;
+
+/*
+ * Format the aggregate summary line body, including `coverage_mib=` and
+ * `coverage_pct=` (the RAM total is known). Returns the length written, or -1
+ * when the buffer is too small.
+ */
+int soak_format_summary(char *buf, size_t cap, const soak_summary *s);
+
+/*
+ * Format one per-segment record body. `alloc_rc` is 0 for a usable segment and
+ * a non-zero failure code otherwise, so a partial run says which segments it
+ * lost and why. Returns the length written, or -1 when the buffer is too
+ * small.
+ */
+int soak_format_segment(char *buf, size_t cap, size_t index, unsigned alloc_rc,
+                        uint64_t obtained_mib, uint64_t offset_mib,
+                        const soak_result *r);
 
 #endif /* PS5_PROBE_SOAK_H */

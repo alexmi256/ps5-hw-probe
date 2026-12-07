@@ -31,8 +31,8 @@ ELF := vram-pattern.elf
 SHADER     := src/compute_fill.s
 SHADER_OBJ := build/compute_fill.o
 SHADER_BIN := build/compute_fill.bin
-SRC := src/main.c src/config.c src/vram.c src/soak.c ../../common/probe.c ../../common/patterns.c ../../common/gpu.c ../../common/gpu-lifecycle.c
-HDR := src/config.h src/vram.h src/soak.h ../../common/probe.h ../../common/patterns.h ../../common/gpu.h ../../common/gpu-lifecycle.h
+SRC := src/main.c src/config.c src/vram.c src/soak.c ../../common/probe.c ../../common/patterns.c ../../common/gpu.c ../../common/gpu-lifecycle.c ../../common/coverage.c
+HDR := src/config.h src/vram.h src/soak.h ../../common/probe.h ../../common/patterns.h ../../common/gpu.h ../../common/gpu-lifecycle.h ../../common/coverage.h
 
 CFLAGS := -Wall -Wextra -Werror -O2
 

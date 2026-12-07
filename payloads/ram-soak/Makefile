@@ -14,8 +14,8 @@ endif
 include $(PS5_PAYLOAD_SDK)/toolchain/prospero.mk
 
 ELF := ram-soak.elf
-SRC := src/main.c src/config.c src/soak.c ../../common/probe.c ../../common/patterns.c
-HDR := src/config.h src/soak.h ../../common/probe.h ../../common/patterns.h
+SRC := src/main.c src/config.c src/soak.c ../../common/probe.c ../../common/patterns.c ../../common/coverage.c
+HDR := src/config.h src/soak.h ../../common/probe.h ../../common/patterns.h ../../common/coverage.h
 
 CFLAGS := -Wall -Wextra -Werror -O2
 
