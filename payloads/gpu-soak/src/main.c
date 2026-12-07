@@ -8,7 +8,8 @@
  *
  * This payload reuses gpu-smoke's proven on-hardware path — dlopen the AGC
  * modules, sceAgcInit, a 1 MiB direct-memory allocation, and a WRITE_DATA pair
- * submitted through sceAgcDriverSubmitDcb — and drives it in a loop whose
+ * submitted through sceAgcDriverSubmitDcb, with sceAgcSuspendPoint called
+ * after every accepted submit (issue #29) — and drives it in a loop whose
  * schedule (when to submit, verify, tick, and stop) lives in soak.c so the host
  * test can pin it without a console. Every iteration writes a fresh marker
  * value and waits on a bounded fence; verification runs every verify_every
@@ -74,22 +75,8 @@ int sceKernelMapDirectMemory(void **address, size_t len, int prot, int flags,
 int sceKernelMunmap(void *address, size_t len);
 int sceKernelReleaseDirectMemory(int64_t offset, size_t len);
 
-/* AGC entry points, resolved at runtime with dlsym. */
-typedef int (*agc_init_fn)(void *state, uint32_t size);
-
-/*
- * 16-byte submission descriptor. Byte-compatible with the reference:
- * BrinooTk/castation tooling/probes/gpu_submit.cpp:20-21
- *   struct Submission { void *words; uint32_t count; uint8_t flag; uint8_t pad[3]; };
- */
-typedef struct {
-    void *words;    /* pointer to the command buffer, in uint32_t words */
-    uint32_t count; /* number of words */
-    uint8_t flag;
-    uint8_t pad[3];
-} agc_submission;
-
-typedef int (*agc_submit_fn)(agc_submission *desc);
+/* The 16-byte submission descriptor and the AGC entry-point types are shared
+ * with the other GPU payloads in common/gpu.h. */
 
 static uint64_t elapsed_us(const struct timespec *start,
                            const struct timespec *end)
@@ -163,9 +150,23 @@ typedef struct {
     void *memory;                 /* base of the direct-memory mapping */
     uint32_t *words;              /* command words at offset 0 */
     volatile uint64_t *marker;    /* the 64-bit write target */
-    agc_submit_fn submit;         /* sceAgcDriverSubmitDcb */
+    gpu_entry_points ep;          /* init/submit/suspend, resolved once */
     unsigned fence_timeout_ms;
 } submit_ctx;
+
+typedef struct {
+    volatile uint64_t *marker;
+    uint64_t value;
+    unsigned timeout_ms;
+    uint64_t *elapsed_us;
+} soak_fence_ctx;
+
+static int soak_fence_wait(void *opaque)
+{
+    soak_fence_ctx *f = opaque;
+
+    return wait_for_value(f->marker, f->value, f->timeout_ms, f->elapsed_us);
+}
 
 static int do_submit(void *opaque, uint64_t iter, uint64_t value,
                      gpu_soak_fence *fence)
@@ -173,10 +174,12 @@ static int do_submit(void *opaque, uint64_t iter, uint64_t value,
     submit_ctx *c = opaque;
     const uintptr_t lo_addr = (uintptr_t)c->marker;
     const uintptr_t hi_addr = lo_addr + 4u;
-    agc_submission desc;
-    int rc;
-
-    (void)iter;
+    gpu_submission desc;
+    soak_fence_ctx fctx;
+    uint64_t elapsed = 0;
+    int submit_rc = 0;
+    int suspend_rc = 0;
+    gpu_round_status status;
 
     /* Reset the marker to the bitwise complement of the target value so a
      * no-op GPU can never be mistaken for a completed write. */
@@ -208,17 +211,38 @@ static int do_submit(void *opaque, uint64_t iter, uint64_t value,
     desc.pad[0] = 0;
     desc.pad[1] = 0;
     desc.pad[2] = 0;
-    rc = c->submit(&desc);
 
-    if (rc != 0) {
-        probe_record("iter=%lu submit=error code=0x%08x value=0x%llx",
-                     (unsigned long)(iter + 1), (unsigned)rc,
+    fctx.marker = c->marker;
+    fctx.value = value;
+    fctx.timeout_ms = c->fence_timeout_ms;
+    fctx.elapsed_us = &elapsed;
+
+    /* submit, then sceAgcSuspendPoint, then the fence. */
+    status = gpu_submit_round(&c->ep, &desc, soak_fence_wait, &fctx,
+                              &submit_rc, &suspend_rc);
+    fence->fenced = (status == GPU_ROUND_FENCED);
+    fence->elapsed_us = elapsed;
+
+    /* A soak can run a million iterations, so the submit/suspend records are
+     * kept to the first iteration and to anything that went wrong rather than
+     * one line pair per submission. The first round is the one the missing
+     * suspend point used to break (issue #29), and a failure names itself. */
+    if (iter == 0 || submit_rc != 0 || suspend_rc != 0) {
+        probe_record("submit i=%lu rc=0x%08x value=0x%llx",
+                     (unsigned long)(iter + 1), (unsigned)submit_rc,
                      (unsigned long long)value);
+        if (submit_rc == 0) {
+            probe_record("suspend i=%lu rc=0x%08x", (unsigned long)(iter + 1),
+                         (unsigned)suspend_rc);
+        }
+    }
+
+    if (submit_rc != 0) {
         return -1;
     }
 
-    fence->fenced = wait_for_value(c->marker, value, c->fence_timeout_ms,
-                                   &fence->elapsed_us);
+    /* A timeout is reported by soak.c's on_timeout callback, which owns the
+     * 1-based iteration numbering for that record. */
     return 0;
 }
 
@@ -260,8 +284,8 @@ int main(void)
     size_t rejected = 0;
     void *agc = NULL;
     void *driver = NULL;
-    agc_init_fn init = NULL;
-    agc_submit_fn submit = NULL;
+    gpu_entry_points ep;
+    const char *skip;
     uint64_t state = 0;
     int init_rc;
     int64_t offset = -1;
@@ -296,7 +320,7 @@ int main(void)
                             "graphics stack previously wedged; reboot the console");
     }
 
-    /* 1. Load the AGC modules and resolve the two entry points. Load by
+    /* 1. Load the AGC modules and resolve the AGC entry points. Load by
      * basename with RTLD_LAZY, never by absolute path with RTLD_NOW (a known
      * hang; see docs/07-agc-spike.md). */
     agc = dlopen("libSceAgc.sprx", RTLD_LAZY);
@@ -321,16 +345,17 @@ int main(void)
         return probe_result(-1, "AGC modules unavailable");
     }
 
-    init = (agc_init_fn)dlsym(agc, "sceAgcInit");
-    submit = (agc_submit_fn)dlsym(driver, "sceAgcDriverSubmitDcb");
-    if (init == NULL) {
-        probe_record("dlsym=sceAgcInit result=missing");
-    }
-    if (submit == NULL) {
-        probe_record("dlsym=sceAgcDriverSubmitDcb result=missing");
-    }
-    if (init == NULL || submit == NULL) {
+    /* Resolve the AGC entry points, including sceAgcSuspendPoint. The helper
+     * records "dlsym=<name> result=ok|missing" for each. */
+    if (gpu_resolve_entry_points(agc, driver, &ep) != 0) {
         return probe_result(-1, "AGC entry points unavailable");
+    }
+
+    /* Without the suspend point only the first submission executes, so a soak
+     * would measure nothing at all. SKIP before AGC is initialised. */
+    skip = gpu_skip_reason(&ep);
+    if (skip != NULL) {
+        return probe_result(-1, "%s", skip);
     }
 
     /* 2. Claim the GPU, then initialise AGC under a watchdog. The marker is
@@ -348,7 +373,7 @@ int main(void)
     } else {
         probe_record("watchdog=armed timeout_ms=%u", cfg.init_timeout_ms);
     }
-    init_rc = init(&state, (uint32_t)sizeof state);
+    init_rc = ep.init(&state, (uint32_t)sizeof state);
     gpu_watchdog_disarm();
     probe_record("agc_init=0x%08x", (unsigned)init_rc);
     if (init_rc != 0) {
@@ -397,7 +422,7 @@ int main(void)
     sctx.memory = memory;
     sctx.words = words;
     sctx.marker = marker;
-    sctx.submit = submit;
+    sctx.ep = ep;
     sctx.fence_timeout_ms = cfg.fence_timeout_ms;
 
     opts.seconds = cfg.seconds;

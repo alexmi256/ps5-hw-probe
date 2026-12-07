@@ -32,7 +32,8 @@ typedef struct {
 } gpu_soak_fence;
 
 /*
- * Perform one iteration: write the marker, submit, and wait on the fence.
+ * Perform one iteration: write the marker, submit, call the suspend point,
+ * and wait on the fence.
  * `iter` is 0-based; `value` is gpu_soak_marker_value(seed, iter). Fill *fence
  * with the outcome. Return 0 on success; a non-zero return means the submit
  * itself failed (the iteration still counts as a submit, but produced no fence).

@@ -57,9 +57,9 @@ out/test_gpu_soak: tests/host/test_gpu_soak.c payloads/gpu-soak/src/config.c pay
 	@mkdir -p out
 	$(HOST_CC) $(HOST_CFLAGS) -o $@ tests/host/test_gpu_soak.c payloads/gpu-soak/src/config.c payloads/gpu-soak/src/soak.c
 
-out/test_gpu: tests/host/test_gpu.c common/gpu.c common/gpu.h
+out/test_gpu: tests/host/test_gpu.c common/gpu.c common/gpu.h common/probe.c common/probe.h
 	@mkdir -p out
-	$(HOST_CC) $(HOST_CFLAGS) -o $@ tests/host/test_gpu.c common/gpu.c
+	$(HOST_CC) $(HOST_CFLAGS) -o $@ tests/host/test_gpu.c common/gpu.c common/probe.c -ldl
 
 out/test_watchdog: tests/host/test_watchdog.c common/gpu-lifecycle.c common/gpu-lifecycle.h common/gpu.c common/gpu.h common/probe.c common/probe.h
 	@mkdir -p out
