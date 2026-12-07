@@ -75,3 +75,28 @@ completion-marker fence, and the cache-flush-before-submit idiom. The payload
 replaces castation's fixed 2 s marker poll with a deadline from the
 configuration (`fence_timeout_ms`), adds the AGC lifecycle from issue #24, and
 verifies the whole region with this repository's own verifier.
+
+## BrinooTk/castation — VideoOut frame sequence
+
+`payloads/vram-frame-soak` adds a VideoOut frame loop around the same compute
+dispatch. Its VideoOut sequence is adapted from
+[BrinooTk/castation](https://github.com/BrinooTk/castation) (GPL-3.0, the same
+licence as this repository):
+
+- `tooling/probes/gpu_probe_present.hpp` `show_triangle()` — the
+  `sceVideoOutOpen` / `sceVideoOutSetBufferAttribute2` /
+  `sceVideoOutSetFlipRate` / `sceVideoOutRegisterBuffers2` /
+  `sceVideoOutSubmitFlip` / `sceVideoOutWaitVblank` / `sceVideoOutClose`
+  sequence, the 1920x1080 frame attribute (`0x8000000022000000`), the
+  2 x `0x1000000` frame allocation with `0x200000` alignment and memory type 3,
+  and the flip argument shape. The file is compiled into castation's
+  `gpu-triangle.elf` by `tooling/probes/gpu_submit.cpp` with `-DGPU_TRIANGLE`;
+  castation's `tools/build-gpu-probe.sh` is the build recipe.
+- `src/demo_renderer.cpp` — the per-frame `SubmitFlip` followed by
+  `WaitVblank` cadence and alternating buffer index.
+
+The payload keeps the call order and parameter types, but adds this
+repository's own bounds: `flip_timeout_s` re-arms the watchdog around the flip
+and vblank wait, and an open or registration failure is a `RESULT: SKIP` rather
+than a fall back to the non-presenting path. The compute shader, command stream
+and verifier are the `vram-pattern` ones described above.

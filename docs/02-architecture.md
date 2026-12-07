@@ -197,6 +197,57 @@ public `amdllpc` build to support `-gfxip=10.1.3`; until that is in place
 `gpu-smoke` can only do clears and copies, which is still enough to exercise
 submission and completion.
 
+### `vram-frame-soak`: the compute path in a VideoOut frame loop (issue #45)
+
+The memory tests are clean far past any plausible threshold, while the games
+crash within seconds to minutes. The remaining difference in *context* is that a
+title owns a VideoOut swapchain, presents every vblank, and submits work in a
+frame cadence. `vram-frame-soak` is the same compute dispatch as
+`vram-pattern`, driven by exactly that loop. It is not a title and it does not
+reproduce a game's allocations, but it separates "sustained compute" from
+"sustained compute plus presentation".
+
+- **VideoOut is required.** The payload opens VideoOut, allocates a
+  double-buffered 1920x1080 frame region, registers it, and flips one buffer per
+  frame. If the open or registration fails it prints
+  `RESULT: SKIP videout open=<rc>` or `RESULT: SKIP videout register=<rc>` and
+  stops. It never silently falls back to the non-presenting compute path,
+  because the frame loop is the experiment. The call order and parameter types
+  are copied from castation's `tooling/probes/gpu_probe_present.hpp`
+  `show_triangle()` (the `-DGPU_TRIANGLE` path of `gpu_submit.cpp`), with the
+  2 x 16 MiB type-3 frame allocation and `SubmitFlip` + `WaitVblank` cadence
+  from `src/demo_renderer.cpp`; see `NOTICE.md`.
+- **One frame at a time.** Each frame CPU-prefills the pattern surface with the
+  complement of the expected words, dispatches the same 64-thread-per-group
+  shader, submits, calls `sceAgcSuspendPoint`, waits on the GPU-written marker
+  under `fence_timeout_ms`, flips, and waits for the vblank. The whole pattern
+  region is verified from the CPU every `verify_every` frames and always after
+  the last one. No more than one submission is in flight.
+- **Bounded in both clocks.** `seconds` (0..86400) is a wall-clock limit and
+  `frames` is an optional frame-count limit; the run stops at whichever comes
+  first. `frames=0` means no frame limit and `seconds=0` means no time limit;
+  both zero is one frame, never an unbounded run. The default is 60 s.
+  `flip_timeout_s` re-arms the driver-call watchdog around the
+  `SubmitFlip`/`WaitVblank` pair, so a console that stops presenting produces a
+  `RESULT: SKIP flip stalled` and leaves the busy marker, rather than spinning.
+- **Records.** One line per frame:
+  `frame=<n> submit=<rc> suspend=<rc> fence_us=<n> flip=<rc> mismatches=<n>`;
+  ticks every `tick_s`:
+  `tick elapsed_s=<n> frames=<n> bytes=<n> mismatches=<n> fps=<n>`; and a final
+  `frame_soak=frames=<n> bytes=<n> verified_bytes=<n> seconds=<n> fps=<n>
+  mismatches=<n>` before the verdict. A frame that did not flip because its
+  submit or fence failed records `flip=0xffffffff`; a non-zero flip return is
+  counted as an error.
+- **Size.** `size_mib` defaults to 4 and is clamped to 1..32. That is the range
+  the compute path has evidence for; a larger request is not promoted to a
+  default. The frame buffers are separate allocations, so the run records both
+  the pattern allocation and the frame allocation.
+- **Lifecycle.** It uses the same busy marker, allocation ladder, init/submit
+  watchdog and discovery-only teardown as the other GPU payloads. A fence
+  timeout keeps the marker and releases nothing. The host suite pins the config
+  parser, the frame/verify schedule and the summary arithmetic; VideoOut itself
+  is only exercised on the console.
+
 ### Inter-submission strategies (issue #33)
 
 The suspend point fixed the first-submission-only behaviour on firmware 13.60,

@@ -21,6 +21,7 @@ PS5_STATUS="$ROOT/tools/ps5-status.sh"
 RUN="$ROOT/tools/run.sh"
 BURN_IN="$ROOT/tools/burn-in.sh"
 VRAM_BURN_IN="$ROOT/tools/vram-burn-in.sh"
+FRAME_BURN_IN="$ROOT/tools/vram-frame-burn-in.sh"
 
 failures=0
 
@@ -188,6 +189,26 @@ case "$vram_out" in
     *) fail "vram-burn-in.sh refusal message does not explain the console is not ready" ;;
 esac
 
+# 4b. vram-frame-burn-in.sh has the same pre-flight contract.
+printf 'size_mib=4\nseconds=60\nframes=0\ntick_s=60\nverify_every=1\nflip_timeout_s=5\n' \
+    > "$tmp/frame-burnin.conf"
+
+set +e
+frame_out="$(timeout 20 bash "$FRAME_BURN_IN" "$tmp/frame-burnin.conf" \
+    --host 127.0.0.1 --poll 1 2>&1)"
+rc=$?
+set -e
+case "$rc" in
+    2|3) : ;;
+    124) fail "vram-frame-burn-in.sh hung past 20s against 127.0.0.1" ;;
+    *)   fail "vram-frame-burn-in.sh exited $rc against 127.0.0.1 (want 2 or 3)" ;;
+esac
+
+case "$frame_out" in
+    *"not ready"*) : ;;
+    *) fail "vram-frame-burn-in.sh refusal message does not explain the console is not ready" ;;
+esac
+
 # 5. Run identity and the overlap refusal. These are pure log operations, so
 #    they need no console and no FTP. tools/log-guard.sh is the same code the
 #    two burn-in scripts use; the scripts are exercised through --check-log,
@@ -210,7 +231,7 @@ EOF
 
 # 5a. The newest run has no RESULT and its 3600 s + margin has not elapsed, so
 #     both scripts must refuse, name the run, and say what --force does.
-for script in "$BURN_IN" "$VRAM_BURN_IN"; do
+for script in "$BURN_IN" "$VRAM_BURN_IN" "$FRAME_BURN_IN"; do
     set +e
     refusal="$(bash "$script" --check-log "$tmp/inflight.log" \
         --now 1700000100 2>&1)"
@@ -235,7 +256,7 @@ for script in "$BURN_IN" "$VRAM_BURN_IN"; do
 done
 
 # 5b. --force proceeds for the deliberate case.
-for script in "$BURN_IN" "$VRAM_BURN_IN"; do
+for script in "$BURN_IN" "$VRAM_BURN_IN" "$FRAME_BURN_IN"; do
     set +e
     forced="$(bash "$script" --check-log "$tmp/inflight.log" \
         --now 1700000100 --force 2>&1)"
@@ -360,8 +381,32 @@ case "$dry_vram" in
     *) fail "vram-burn-in.sh --dry-run lost log_mode=truncate" ;;
 esac
 
+printf 'size_mib=4\nseconds=60\nframes=0\ntick_s=60\nverify_every=1\nflip_timeout_s=5\nlog_mode=truncate\n' \
+    > "$tmp/frame-mode.conf"
+
+set +e
+dry_frame="$(bash "$FRAME_BURN_IN" "$tmp/frame-mode.conf" --dry-run 2>&1)"
+rc=$?
+set -e
+case "$rc" in
+    0) : ;;
+    *) fail "vram-frame-burn-in.sh --dry-run exited $rc (want 0)" ;;
+esac
+case "$dry_frame" in
+    *log_mode=truncate*) : ;;
+    *) fail "vram-frame-burn-in.sh --dry-run lost log_mode=truncate" ;;
+esac
+case "$dry_frame" in
+    *frames=0*) : ;;
+    *) fail "vram-frame-burn-in.sh --dry-run lost frames=0" ;;
+esac
+case "$dry_frame" in
+    *flip_timeout_s=5*) : ;;
+    *) fail "vram-frame-burn-in.sh --dry-run lost flip_timeout_s=5" ;;
+esac
+
 if [ "$failures" -eq 0 ]; then
-    printf 'tools: ps5-status + run.sh + burn-in.sh + vram-burn-in.sh smoke test OK\n'
+    printf 'tools: ps5-status + run.sh + burn-in.sh + vram-burn-in.sh + vram-frame-burn-in.sh smoke test OK\n'
     exit 0
 fi
 printf '%d check(s) failed\n' "$failures" >&2
