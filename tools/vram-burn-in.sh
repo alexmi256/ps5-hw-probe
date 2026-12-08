@@ -40,7 +40,7 @@
 # owner's hardware.
 #
 # Usage: vram-burn-in.sh <profile.conf> [--host H] [--size-mib N]
-#                                       [--seconds N] [--poll S]
+#                                       [--seconds N] [--poll S] [--grace N]
 #                                       [--firmware V] [--force] [--dry-run]
 #       vram-burn-in.sh --check-log FILE [--now EPOCH] [--force]
 #       vram-burn-in.sh --check-evidence FILE [--verdict V]
@@ -65,6 +65,11 @@ PROG="$(basename "$0")"
 . "$HERE/provenance.sh"
 # shellcheck source=power-metrics.sh
 . "$HERE/power-metrics.sh"
+# The post-deadline reader is shared with tools/burn-in.sh.
+BURN_IN_TOOL_LIB=1
+# shellcheck source=burn-in.sh
+. "$HERE/burn-in.sh"
+unset BURN_IN_TOOL_LIB
 
 HOST=192.168.8.170
 FTP_PORT=2121
@@ -81,6 +86,7 @@ EVIDENCE_VERDICT='RESULT: PASS'
 EVIDENCE_VERDICT_SET=0
 NOW_OVERRIDE=
 MARGIN_S=120
+GRACE=15
 DEFAULT_EXPECTED_S=300
 
 PROFILE=
@@ -112,6 +118,7 @@ usage() {
     printf '  --regions N    override the number of direct-memory regions (1..16)\n'
     printf '  --seconds N    override the profile seconds (0 = single pass)\n'
     printf '  --poll S       poll the remote log every S seconds (default %s)\n' "$POLL"
+    printf '  --grace N      after the deadline, keep reading the log for up to N seconds (default %s)\n' "$GRACE"
     printf '  --firmware V   console firmware for the transcript header\n'
     printf '  --force        start even if a run marker has no RESULT yet; the two\n'
     printf '                 runs share one console and one log, so the in-flight\n'
@@ -142,6 +149,7 @@ while [ $# -gt 0 ]; do
         --regions) REGIONS_OVERRIDE=${2:?$PROG: --regions needs a value}; shift 2 ;;
         --seconds) SECONDS_OVERRIDE=${2:?$PROG: --seconds needs a value}; shift 2 ;;
         --poll) POLL=${2:?$PROG: --poll needs a value}; shift 2 ;;
+        --grace) GRACE=${2:?$PROG: --grace needs a value}; shift 2 ;;
         --firmware) FIRMWARE=${2:?$PROG: --firmware needs a value}; shift 2 ;;
         --force) FORCE=1; shift ;;
         --dry-run) DRY_RUN=1; shift ;;
@@ -210,12 +218,13 @@ fi
 [ -f "$PROFILE" ] || { printf '%s: no such profile: %s\n' "$PROG" "$PROFILE" >&2; exit 66; }
 [ -r "$PROFILE" ] || { printf '%s: not readable: %s\n' "$PROG" "$PROFILE" >&2; exit 66; }
 
-for flag in --size-mib --regions --seconds --poll; do
+for flag in --size-mib --regions --seconds --poll --grace; do
     case "$flag" in
         --size-mib) val=$SIZE_OVERRIDE ;;
         --regions) val=$REGIONS_OVERRIDE ;;
         --seconds) val=$SECONDS_OVERRIDE ;;
         --poll) val=$POLL ;;
+        --grace) val=$GRACE ;;
     esac
     if [ -n "$val" ] && ! is_uint "$val"; then
         printf '%s: %s expects a non-negative integer\n' "$PROG" "$flag" >&2
@@ -541,7 +550,16 @@ while :; do
     fi
 
     if [ "$(date +%s)" -ge "$end_epoch" ]; then
-        verdict="UNKNOWN (no RESULT within ${expected_s}s + margin)"
+        if burn_in_final_read "$tmp_log" "$RUN_ID" "$end_epoch" "$GRACE"; then
+            verdict=$FINAL_VERDICT
+            result_rc=0
+            printf '%s: RESULT arrived %ss after the deadline; using it\n' \
+                "$PROG" "$FINAL_LATE_S"
+        else
+            waited=$(( $(date +%s) - start_epoch ))
+            [ "$waited" -ge 0 ] || waited=0
+            verdict="UNKNOWN (no RESULT within ${expected_s}s + margin; waited ${waited}s total)"
+        fi
         break
     fi
     sleep "$POLL"

@@ -697,6 +697,174 @@ for want in kernel=burn burn_iters=1000 present=0 queue_depth=2 target_watts=110
     esac
 done
 
+# 5f. A verdict that arrives after the deadline is still a verdict (#54). A
+#     mocked console makes the late write happen without waiting minutes: a
+#     fake date advances past the deadline, and a fake curl appends RESULT on
+#     the third fetch, which is the post-deadline read. The scripts under test
+#     are copied with their real helpers; only the console-facing tools are
+#     stubs.
+make_burnin_mock() {
+    local tag=$1 sb="$tmp/$1"
+
+    mkdir -p "$sb/tools" "$sb/bin" "$sb/state" \
+        "$sb/payloads/ram-soak" "$sb/payloads/vram-pattern" \
+        "$sb/payloads/vram-frame-soak"
+    cp "$ROOT/tools/burn-in.sh" "$ROOT/tools/vram-burn-in.sh" \
+        "$ROOT/tools/vram-frame-burn-in.sh" "$ROOT/tools/log-guard.sh" \
+        "$ROOT/tools/provenance.sh" "$ROOT/tools/power-metrics.sh" \
+        "$sb/tools/"
+    : > "$sb/payloads/ram-soak/ram-soak.elf"
+    : > "$sb/payloads/vram-pattern/vram-pattern.elf"
+    : > "$sb/payloads/vram-frame-soak/vram-frame-soak.elf"
+    : > "$sb/state/remote.log"
+    printf 'size_mib=4\nseconds=1\nframes=0\nmode=all\ntick_s=60\nverify_every=1\nflip_timeout_s=5\nlog_mode=append\n' \
+        > "$sb/profile.conf"
+
+    cat > "$sb/tools/ps5-status.sh" <<'EOF'
+#!/usr/bin/env bash
+printf 'status: ready\n'
+printf 'loader: open\nftp: open\nklog: open\nmetrics: open\n'
+exit 0
+EOF
+
+    cat > "$sb/tools/run.sh" <<'EOF'
+#!/usr/bin/env bash
+elf=$1
+shift
+out=
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --out) out=$2; shift 2 ;;
+        --host|--timeout|--firmware) shift 2 ;;
+        *) shift ;;
+    esac
+done
+mkdir -p "$out"
+name=$(basename "$elf" .elf)
+{
+    printf 'builder=host test-builder\n'
+    printf 'sdk=/opt/test-sdk\n'
+    printf 'sdk_version=test-sdk\n'
+    printf 'firmware=13.60\n'
+} > "$out/$(date +%Y%m%d-%H%M%S)-$name.log"
+exit 0
+EOF
+
+    cat > "$sb/bin/date" <<'EOF'
+#!/usr/bin/env bash
+if [ "$#" -eq 1 ] && [ "$1" = '+%s' ]; then
+    n=$(( $(cat "$STATE/date_calls" 2>/dev/null || echo 0) + 1 ))
+    printf '%s\n' "$n" > "$STATE/date_calls"
+    printf '%s\n' "$(( 1700000000 + n * 500 ))"
+    exit 0
+fi
+exec "$REAL_DATE" "$@"
+EOF
+
+    cat > "$sb/bin/curl" <<'EOF'
+#!/usr/bin/env bash
+out=
+upload=
+url=
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -o) out=$2; shift 2 ;;
+        -T) upload=$2; shift 2 ;;
+        -Q) shift 2 ;;
+        -*) shift ;;
+        *) url=$1; shift ;;
+    esac
+done
+case "$url" in
+    http://*|https://*) exit 1 ;;
+esac
+case "$url" in
+    *.log)
+        remote="$STATE/remote.log"
+        if [ -n "$upload" ]; then
+            cp "$upload" "$remote"
+            exit 0
+        fi
+        n=$(( $(cat "$STATE/fetch_calls" 2>/dev/null || echo 0) + 1 ))
+        printf '%s\n' "$n" > "$STATE/fetch_calls"
+        if [ "${SERVE_LATE:-0}" = 1 ] && [ "$n" -ge 3 ]; then
+            printf '\nRESULT: PASS\n' >> "$remote"
+        fi
+        if [ -n "$out" ]; then
+            cp "$remote" "$out"
+        else
+            cat "$remote"
+        fi
+        exit 0
+        ;;
+esac
+exit 0
+EOF
+
+    chmod +x "$sb/bin/date" "$sb/bin/curl" "$sb/tools/ps5-status.sh" \
+        "$sb/tools/run.sh"
+}
+
+run_burnin_mock() {
+    local script=$1 sb=$2 serve=$3 grace=$4
+
+    set +e
+    mock_out="$(STATE="$sb/state" SERVE_LATE="$serve" REAL_DATE="$REAL_DATE" \
+        PATH="$sb/bin:$PATH" timeout 30 bash "$sb/tools/$(basename "$script")" \
+        "$sb/profile.conf" --host 127.0.0.1 --poll 1 --seconds 1 \
+        --grace "$grace" --firmware 13.60 2>&1)"
+    mock_rc=$?
+    set -e
+}
+
+REAL_DATE="$(command -v date)"
+export REAL_DATE
+
+for script in "$BURN_IN" "$VRAM_BURN_IN" "$FRAME_BURN_IN"; do
+    prog="$(basename "$script")"
+
+    case "$(bash "$script" --help 2>&1)" in
+        *'--grace N'*'(default 15)'*) : ;;
+        *) fail "$prog: --help does not show the --grace default" ;;
+    esac
+
+    # The RESULT is written after the deadline; the final read must use it and
+    # exit 0 with the late-arrival note.
+    sb="$tmp/late-$prog"
+    make_burnin_mock "late-$prog"
+    run_burnin_mock "$script" "$sb" 1 15
+    case "$mock_rc" in
+        0) : ;;
+        *) fail "$prog: a late RESULT exited $mock_rc (want 0)" ;;
+    esac
+    case "$mock_out" in
+        *'RESULT: PASS'*) : ;;
+        *) fail "$prog: a late RESULT was not reported as PASS" ;;
+    esac
+    case "$mock_out" in
+        *'RESULT arrived '*'after the deadline'*) : ;;
+        *) fail "$prog: a late RESULT has no after-the-deadline note" ;;
+    esac
+
+    # No RESULT even after the final read: still UNKNOWN, still exit 3, and the
+    # message says how long the harness waited in total.
+    sb="$tmp/none-$prog"
+    make_burnin_mock "none-$prog"
+    run_burnin_mock "$script" "$sb" 0 0
+    case "$mock_rc" in
+        3) : ;;
+        *) fail "$prog: no RESULT exited $mock_rc (want 3)" ;;
+    esac
+    case "$mock_out" in
+        *"UNKNOWN (no RESULT within "*) : ;;
+        *) fail "$prog: a missing RESULT did not report UNKNOWN" ;;
+    esac
+    case "$mock_out" in
+        *"waited "*"s total"*) : ;;
+        *) fail "$prog: a missing RESULT does not say how long it waited" ;;
+    esac
+done
+
 # 6. Power sampling (#50). The formatting is pure text work, so it is pinned
 #    against the exporter's real shape without a console or an exporter.
 printf 'ps5_power_watts 108.144\nps5_fan_duty_ratio 0.1006\nps5_temperature_celsius{sensor="cpu"} 34\n' \
