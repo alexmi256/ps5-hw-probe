@@ -33,7 +33,7 @@ payloads and are not dated in the source.
 | 64 MiB VRAM allocation | `0x80020023`; the ladder fell back to 32 MiB | 32 MiB, 0.2 % | **unreachable by this method** beyond 32 MiB |
 | First-party max-load diagnostic | QA Inspection Max Load: mean 274.3 W, peak 284.5 W for 10.5 min, no faults; GDDR6 Inspection: mean 111.4 W | n/a (whole-console telemetry, not a memory window) | **established** for the load levels measured |
 | Control: a light title | PPSA04354 ran 54.8 min at mean 55.5 W (45.3-58.6), 36-39 C, GPU domains at 2.230 GHz, no fault | 1 title, ~1 hour | **established** |
-| Power at fault | 1 Hz recorder, 10 s before a genuine `0xa0d0c005` fault: 196.5-199.0 W, mean 197.6 W, slope +0.12 W/s; five captures of the same title at 197-218 W mean | 5 captures, 1 title | **established** for the title and load measured |
+| Power at fault | 1 Hz recorder, 10 s before a genuine `0xa0d0c005` fault: 196.5-199.0 W, mean 197.6 W, slope +0.12 W/s. `PPSA01748`: four captures at 197.6 / 200.5 / 200.9 / 201.7 W mean; `PPSA38500`: two at 216.5 and 218.2 W mean | 6 captures, 2 titles | **established** for these titles and loads |
 | Output resolution vs load | GotG at 720p output drew 199.3-201.3 W, the same as its default 197-218 W, and still faulted (2.2 min) | 1 title | **established** that output resolution does not reduce the workload |
 | Title GPU path | A Vulkan title (PPSA99130, RADV/AGC) ran all 16 samples clean: 36.3-66.0 W per sample, 0 faults | 1 title, 16 samples | **established** |
 | Our own stress title | 106.8 min capture, 5,220 samples above 200 W, peak 257.1 W, 72 C, GPU clock 2.000-2.230 GHz, 0 faults; 2048 MiB/s allocation churn for 414 rounds with 0 failures | up to 2048 MiB per allocation, 2048 MiB/s churn | **established** that these levels do not reproduce the fault |
@@ -296,7 +296,9 @@ works is a compute dispatch. The path that did not work was filling memory with
 - The 10 s before a genuine `0xa0d0c005` fault was sampled at 1 Hz by the fault
   recorder: **196.5-199.0 W** (mean **197.6 W**, slope **+0.12 W/s**), CPU
   **49 → 56 °C** (slope +0.57 °C/s), clock domains 20 and 25 at 2.22 GHz with no
-  drop event. Four later captures of the same title ran at **197-218 W** mean.
+  drop event. Three later captures of the same title ran at **200.5 / 200.9 /
+  201.7 W** mean, and two captures of a second title (`PPSA38500`) at **216.5 /
+  218.2 W** mean - six captures across two titles, none with a power sag.
   The **104-131 W** figures quoted earlier were `metrics.prom` snapshots read
   after the title had been torn down: post-mortem samples, not load
   ([§8](#8-fault-recorder-issue-57); `captures/recorder/fault-20261207T140102Z`).
@@ -496,7 +498,8 @@ one sample. In the 10 s before it:
 | CPU temperature | **49 → 56 °C**, slope **+0.57 °C/s** |
 | SoC clocks (domains 20, 25) | **2.22 GHz**, +/-0.18 % jitter, **0 drop events** |
 
-The other four captures put the same title at **197-218 W** mean over their last
+The other five captures split by title: `PPSA01748` at **200.5, 200.9 and
+201.7 W** mean, `PPSA38500` at **216.5 and 218.2 W** mean, each over its last
 10 s, again with no power sag or clock drop. The older **104-131 W** figures were
 `metrics.prom` snapshots taken after the game had exited; capture-time power had
 already fallen, so they are post-mortem samples, not load. Measure load at fault
