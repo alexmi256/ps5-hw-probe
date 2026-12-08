@@ -117,6 +117,63 @@ fault within 2-16 minutes of running a retail title.
 - **VRAM bad pages.** The `ras/` directory is not exposed on this kernel, so
   there is no bad-page counter; fill-and-verify is the substitute.
 
+## Concurrency, transients, submission rate, copies, and EDC
+
+Every test above holds one context in steady state. A title does neither: it runs
+several address spaces, it transitions between idle and load constantly, and it
+submits work in small bursts. This suite covers those, and reads the GPU's
+error-detection counters around each phase.
+
+### Results
+
+| phase | what it does | duration | result |
+|---|---|---|---|
+| 1 | **four concurrent contexts** (2 graphics + 2 compute), each its own address space | 8 min | 0 mismatches, 2090 MHz, 62 °C |
+| 2 | **load oscillation**, 3 s load / 3 s idle, 100 cycles | 10 min | 0 mismatches across 100 transitions |
+| 3 | **submit-rate churn**, 1 MiB buffers, ~1024 submissions per iteration | 5 min | 7,380 iterations (~7.6 M submissions), 50 GB/s, 0 mismatches |
+| 4 | **copy path**, 2 GiB chained through 32 buffer copies per iteration | 5 min | 13,894 iterations, 193 GB/s, 0 mismatches, 2191 MHz |
+
+Phase 1 matters most: it is the only configuration where the GPU reloads page
+tables underneath running work, because four processes hold four independent
+address spaces. Phase 2 is the only one that leaves steady state, so it is the
+one that could catch a clock or voltage transition problem.
+
+### EDC and fault counters
+
+Read with UMR before the suite and after every phase. Correctable memory errors
+are exactly what a marginal-DRAM theory predicts and no pass/fail test can see.
+
+| register | what it counts | baseline | after 4 phases |
+|---|---|---|---|
+| `mmGCVM_L2_PROTECTION_FAULT_STATUS` | GPU page faults | 0x00000000 | **0x00000000** |
+| `mmGCEA_EDC_CNT` | GC memory correctable EDC | 0x00000000 | **0x00000000** |
+| `mmGCEA_EDC_CNT2` | GC memory correctable EDC | 0x00000000 | **0x00000000** |
+| `mmGC_EDC_OVERFLOW` | EDC counter overflow | 0x00000000 | **0x00000000** |
+| `mmCP_GFX_ERROR` | command processor error | 0x00000000 | **0x00000000** |
+| `mmCPC_UTCL1_ERROR` | CP translation error | 0x00000000 | **0x00000000** |
+| `mmMMEA0_EDC_CNT` | MMHUB memory correctable EDC | 0x00000000 | **0x00000000** |
+
+(`mmGCEA_ERR_STATUS` reads 0x00000300 at baseline and is unchanged throughout —
+static configuration bits, not an error count.)
+
+Across roughly 30 minutes of concurrent, oscillating, submit-heavy and
+copy-heavy load, the memory subsystem never logged a single correctable error.
+
+### SDMA is not reachable from Vulkan here
+
+RADV on this APU exposes graphics+compute, video decode, video encode and
+sparse queue families — but **no transfer-only family**, so the SDMA engines
+cannot be driven from Vulkan. Phase 4 exercises the copy path on the GFX ring
+instead. The DMA engines remain the one GPU block this track has not loaded.
+
+### Harness note
+
+The copy mode initially reported every word wrong. That was a harness bug, not
+hardware: a single descriptor set was updated twice while recording the command
+buffer, so the fill dispatch resolved to the destination buffer and the copy
+chain then overwrote it. Two descriptor sets, and it passes at 193-202 GB/s.
+Worth stating because the failure looked exactly like corrupt memory.
+
 ## Pitfalls that cost time (all application bugs, none hardware)
 
 1. **RADV segfaults instead of erroring** when a compute shader uses a descriptor
