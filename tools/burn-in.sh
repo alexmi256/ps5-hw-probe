@@ -31,8 +31,8 @@
 # print first, so a PASS is never buried under header complaints (#48).
 #
 # Usage: burn-in.sh <profile.conf> [--host H] [--size-mib N] [--seconds N]
-#                                    [--poll S] [--firmware V] [--force]
-#                                    [--dry-run]
+#                                    [--poll S] [--grace N] [--firmware V]
+#                                    [--force] [--dry-run]
 #       burn-in.sh --check-log FILE [--now EPOCH] [--force]
 #       burn-in.sh --check-evidence FILE [--verdict V]
 #
@@ -45,6 +45,46 @@
 #   75 refused: another run is still in flight (override with --force)
 
 set -euo pipefail
+
+# burn_in_final_read <file> <run-id> <deadline> <grace>
+#
+# The poll loop stops at the deadline, but the payload's own final verification
+# can write RESULT a few seconds later. Look at the log once more, and when it
+# still has no RESULT, wait up to <grace> seconds and look one final time. Sets
+# FINAL_VERDICT and FINAL_LATE_S (seconds past the deadline) and returns 0 when
+# this run's RESULT is present; returns 1 otherwise.
+#
+# Defined here and sourced by the sibling burn-in tools so the final-read
+# policy is written once.
+burn_in_final_read() {
+    local file=$1 id=$2 deadline=$3 grace=$4 verdict now
+
+    if ftp_get_log "$file" && verdict=$(log_guard_verdict "$file" "$id"); then
+        now=$(date +%s)
+        FINAL_LATE_S=$(( now > deadline ? now - deadline : 0 ))
+        FINAL_VERDICT=$verdict
+        return 0
+    fi
+
+    if [ "$grace" -gt 0 ]; then
+        sleep "$grace"
+        if ftp_get_log "$file" && verdict=$(log_guard_verdict "$file" "$id"); then
+            now=$(date +%s)
+            FINAL_LATE_S=$(( now > deadline ? now - deadline : 0 ))
+            FINAL_VERDICT=$verdict
+            return 0
+        fi
+    fi
+
+    FINAL_VERDICT=
+    FINAL_LATE_S=0
+    return 1
+}
+
+# The sibling burn-in tools source this file for burn_in_final_read() only.
+if [ "${BURN_IN_TOOL_LIB:-0}" = 1 ]; then
+    return 0
+fi
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
@@ -75,6 +115,7 @@ EVIDENCE_VERDICT='RESULT: PASS'
 EVIDENCE_VERDICT_SET=0
 NOW_OVERRIDE=
 MARGIN_S=120
+GRACE=15
 DEFAULT_EXPECTED_S=300
 
 PROFILE=
@@ -113,6 +154,7 @@ usage() {
     printf '  --run-index N  rotation index; offset = index * step\n'
     printf '  --seconds N    override the profile seconds for this run\n'
     printf '  --poll S       poll the remote log every S seconds (default %s)\n' "$POLL"
+    printf '  --grace N      after the deadline, keep reading the log for up to N seconds (default %s)\n' "$GRACE"
     printf '  --firmware V   console firmware for the transcript header\n'
     printf '  --force        start even if a run marker has no RESULT yet; the two\n'
     printf '                 runs share one console and one log, so the in-flight\n'
@@ -146,6 +188,7 @@ while [ $# -gt 0 ]; do
         --run-index) RUN_INDEX_OVERRIDE=${2:?$PROG: --run-index needs a value}; shift 2 ;;
         --seconds) SECONDS_OVERRIDE=${2:?$PROG: --seconds needs a value}; shift 2 ;;
         --poll) POLL=${2:?$PROG: --poll needs a value}; shift 2 ;;
+        --grace) GRACE=${2:?$PROG: --grace needs a value}; shift 2 ;;
         --firmware) FIRMWARE=${2:?$PROG: --firmware needs a value}; shift 2 ;;
         --force) FORCE=1; shift ;;
         --dry-run) DRY_RUN=1; shift ;;
@@ -214,7 +257,7 @@ fi
 [ -f "$PROFILE" ] || { printf '%s: no such profile: %s\n' "$PROG" "$PROFILE" >&2; exit 66; }
 [ -r "$PROFILE" ] || { printf '%s: not readable: %s\n' "$PROG" "$PROFILE" >&2; exit 66; }
 
-for flag in --size-mib --segment-mib --chunk-mib --segments --offset-step-mib --run-index --seconds --poll; do
+for flag in --size-mib --segment-mib --chunk-mib --segments --offset-step-mib --run-index --seconds --poll --grace; do
     case "$flag" in
         --size-mib) val=$SIZE_OVERRIDE ;;
         --segment-mib) val=$SEGMENT_MIB_OVERRIDE ;;
@@ -224,6 +267,7 @@ for flag in --size-mib --segment-mib --chunk-mib --segments --offset-step-mib --
         --run-index) val=$RUN_INDEX_OVERRIDE ;;
         --seconds) val=$SECONDS_OVERRIDE ;;
         --poll) val=$POLL ;;
+        --grace) val=$GRACE ;;
     esac
     if [ -n "$val" ] && ! is_uint "$val"; then
         printf '%s: %s expects a non-negative integer\n' "$PROG" "$flag" >&2
@@ -467,7 +511,16 @@ while :; do
     fi
 
     if [ "$(date +%s)" -ge "$end_epoch" ]; then
-        verdict="UNKNOWN (no RESULT within ${RUN_SECONDS}s + margin)"
+        if burn_in_final_read "$tmp_log" "$RUN_ID" "$end_epoch" "$GRACE"; then
+            verdict=$FINAL_VERDICT
+            result_rc=0
+            printf '%s: RESULT arrived %ss after the deadline; using it\n' \
+                "$PROG" "$FINAL_LATE_S"
+        else
+            waited=$(( $(date +%s) - start_epoch ))
+            [ "$waited" -ge 0 ] || waited=0
+            verdict="UNKNOWN (no RESULT within ${RUN_SECONDS}s + margin; waited ${waited}s total)"
+        fi
         break
     fi
     sleep "$POLL"
