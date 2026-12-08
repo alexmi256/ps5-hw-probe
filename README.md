@@ -51,6 +51,7 @@ payloads exist. Full reasoning and the raw fault evidence: `docs/01-evidence.md`
 | file | question it answers |
 |---|---|
 | [`docs/09-findings.md`](docs/09-findings.md) | what has been established or ruled out, and what the payload method cannot reach |
+| [`docs/10-linux.md`](docs/10-linux.md) | what a Linux install on the same console adds, and what it still cannot reach |
 | [`docs/00-brief.md`](docs/00-brief.md) | what must this do, what is refused, what is still unknown |
 | [`docs/01-evidence.md`](docs/01-evidence.md) | the measurements that scoped the tests |
 | [`docs/02-architecture.md`](docs/02-architecture.md) | payload vs native app, repo layout, why one component per binary |
