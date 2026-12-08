@@ -349,7 +349,11 @@ reproduce a game's allocations, but it separates "sustained compute" from
 ### Power-targeted load: `kernel`, `queue_depth` and `present` (issue #50)
 
 Every payload test before #50 loaded the console to roughly **25 W**, while the
-crashing titles sat at **104–131 W** (`09-findings.md`; #50). The frame soak
+crashing titles run at about **197 W** (1 Hz recorder, `09-findings.md` §8). The
+**104-131 W** figures quoted in #50 were `metrics.prom` snapshots taken after
+the title had exited, not load. The ~40 W payload ceiling is a factor of five
+below real load, but that applies to the payloads, not the project: the later
+Vulkan stress title reached **234-257 W** (`09-findings.md` §10). The frame soak
 above proves presentation plus compute stays clean, but it does not put the GPU
 in the load regime where the crashes happen. Three changes make that regime
 reachable without pretending a payload is a game:

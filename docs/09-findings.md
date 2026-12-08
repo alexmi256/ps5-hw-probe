@@ -33,6 +33,7 @@ payloads and are not dated in the source.
 | 64 MiB VRAM allocation | `0x80020023`; the ladder fell back to 32 MiB | 32 MiB, 0.2 % | **unreachable by this method** beyond 32 MiB |
 | First-party max-load diagnostic | QA Inspection Max Load: mean 274.3 W, peak 284.5 W for 10.5 min, no faults; GDDR6 Inspection: mean 111.4 W | n/a (whole-console telemetry, not a memory window) | **established** for the load levels measured |
 | Control: a light title | PPSA04354 ran 54.8 min at mean 55.5 W (45.3-58.6), 36-39 C, GPU domains at 2.230 GHz, no fault | 1 title, ~1 hour | **established** |
+| Power at fault | 1 Hz recorder, 10 s before a genuine `0xa0d0c005` fault: 196.5-199.0 W, mean 197.6 W, slope +0.12 W/s. `PPSA01748`: four captures at 197.6 / 200.5 / 200.9 / 201.7 W mean; `PPSA38500`: two at 216.5 and 218.2 W mean | 6 captures, 2 titles | **established** for these titles and loads |
 | Output resolution vs load | GotG at 720p output drew 199.3-201.3 W, the same as its default 197-218 W, and still faulted (2.2 min) | 1 title | **established** that output resolution does not reduce the workload |
 | Title GPU path | A Vulkan title (PPSA99130, RADV/AGC) ran all 16 samples clean: 36.3-66.0 W per sample, 0 faults | 1 title, 16 samples | **established** |
 | Our own stress title | 106.8 min capture, 5,220 samples above 200 W, peak 257.1 W, 72 C, GPU clock 2.000-2.230 GHz, 0 faults; 2048 MiB/s allocation churn for 414 rounds with 0 failures | up to 2048 MiB per allocation, 2048 MiB/s churn | **established** that these levels do not reproduce the fault |
@@ -292,9 +293,19 @@ works is a compute dispatch. The path that did not work was filling memory with
 - 17 die sensors (`soc0`–`soc15`, `cpu`) peaked at **51–53 °C** with a
   **6–7 °C spread** across the die; fan duty was 1.0 for the whole run
   (`01-evidence.md:79-85`; `06-investigation-log.md:104-117`).
-- GPU boost held about 2.1 GHz to the last pre-fault sample. Rail power
-  collapsed only *after* the fault (98 W → 30 W, 2.23 GHz → 1.80 GHz), which is
-  the title's load disappearing, not a power failure (`01-evidence.md:83-84`;
+- The 10 s before a genuine `0xa0d0c005` fault was sampled at 1 Hz by the fault
+  recorder: **196.5-199.0 W** (mean **197.6 W**, slope **+0.12 W/s**), CPU
+  **49 → 56 °C** (slope +0.57 °C/s), clock domains 20 and 25 at 2.22 GHz with no
+  drop event. Three later captures of the same title ran at **200.5 / 200.9 /
+  201.7 W** mean, and two captures of a second title (`PPSA38500`) at **216.5 /
+  218.2 W** mean - six captures across two titles, none with a power sag.
+  The **104-131 W** figures quoted earlier were `metrics.prom` snapshots read
+  after the title had been torn down: post-mortem samples, not load
+  ([§8](#8-fault-recorder-issue-57); `captures/recorder/fault-20261207T140102Z`).
+- GPU boost held about 2.1 GHz to the last pre-fault sample. Snapshots *after*
+  the fault show the rail falling (98 W → 30 W, 2.23 GHz → 1.80 GHz); the 98 W
+  is itself a post-fault sample, not pre-fault load, and the sequence is the
+  title's load disappearing, not a power failure (`01-evidence.md:83-84`;
   `06-investigation-log.md:111-113`).
 - Moving the console to a colder room did not change the time to fault
   (`01-evidence.md:85`; `06-investigation-log.md:114`).
@@ -471,26 +482,34 @@ a console can pass a compute/power load and still hand the GPU a bad address.
 
 ## 8. Fault recorder (issue #57)
 
-**Status: empty.** `tools/fault-recorder.py` samples `ps5-exporter` at 1 Hz and
-streams the kernel log across a real title run, so a crash can be bracketed in
-time instead of timed by hand. No capture has been recorded with it yet, so this
-section deliberately contains no result. Do not fill it from the pre-recorder
-evidence in §§1–5, and do not treat a recorder hint as a finding: the hints are
-observations with numbers, not verdicts.
+**Grade: established** for the captures recorded.
 
-When a capture exists, record here, with the capture path:
+`tools/fault-recorder.py` samples `ps5-exporter` at 1 Hz and streams the kernel
+log across a real title run, so a crash can be bracketed in time instead of
+timed by hand. Five captures were recorded on firmware 13.60 on 2026-12-07, all
+on the same title and all ending in `0xa0d0c005` / `Unmapped page access`.
 
-- date, firmware, title, and whether the failure was Mode A or Mode B;
-- time from first sample to fault, and the fault trigger
-  (`ps5_game_running` 1→0 or the matching klog line);
-- the fault code and every fault VA with its permission and raw word;
-- power at fault, the 10 s minimum/mean/slope, the temperature slope, and every
-  clock change in the window;
-- which hint the tool printed, with the numbers behind it, and explicitly what
-  the capture does **not** prove.
+The first, `captures/recorder/fault-20261207T140102Z`, bracketed the fault within
+one sample. In the 10 s before it:
 
-Until that capture exists, the only accurate statement is: the recorder is
-ready, and it has not yet observed a real crash.
+| metric | value |
+|---|---|
+| power | min **196.5 W**, mean **197.6 W**, max **199.0 W**, slope **+0.12 W/s** |
+| CPU temperature | **49 → 56 °C**, slope **+0.57 °C/s** |
+| SoC clocks (domains 20, 25) | **2.22 GHz**, +/-0.18 % jitter, **0 drop events** |
+
+The other five captures split by title: `PPSA01748` at **200.5, 200.9 and
+201.7 W** mean, `PPSA38500` at **216.5 and 218.2 W** mean, each over its last
+10 s, again with no power sag or clock drop. The older **104-131 W** figures were
+`metrics.prom` snapshots taken after the game had exited; capture-time power had
+already fallen, so they are post-mortem samples, not load. Measure load at fault
+only with the recorder running during the title.
+
+Taken together, these captures exclude power delivery and thermal throttling
+for these crashes with numbers: there was no sag and no drop. They do not prove
+the title crashed, which the klog match does, and they do not identify the
+fault's cause. The recorder's hint is an observation with numbers, not a
+verdict.
 
 ---
 
@@ -546,7 +565,14 @@ reproduced at any of them.
 
 The question this section answers is narrow: can this console be loaded past the
 point where real titles fail, with something we control? The titles fail at
-**197-218 W** with GPU clock domain 20 at ~2.22 GHz, after 3.5 s to 22.7 min.
+**197-218 W** with GPU clock domain 20 at ~2.22 GHz, after 3.5 s to 22.7 min
+(1 Hz recorder, [§8](#8-fault-recorder-issue-57); the older 104-131 W figures
+were post-crash snapshots, not load).
+
+The #50 power-targeted payloads reached about **40 W**, a factor of five below
+the real load. That factor applies to the payloads, not to the project's current
+capability: the Vulkan stress title below sustained **234-257 W**, so the old
+"~40 W synthetic ceiling" is not a current limit.
 
 ### Established
 

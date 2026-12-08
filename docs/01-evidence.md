@@ -82,6 +82,11 @@ GPU's own writes read back correctly, not how long it can sustain traffic.
   1.0 for the whole run.
 - GPU boost held ~2.1 GHz up to the last pre-fault sample; rail power collapses
   only *after* the fault, which is the load disappearing, not the cause.
+- `ps5_power_watts` read after the title has exited is a post-mortem sample, not
+  a load measurement. The **104-131 W** figures quoted in early write-ups were
+  `metrics.prom` snapshots taken then, when capture-time power had already
+  fallen. Load at the moment of a fault requires `tools/fault-recorder.py`
+  sampling at 1 Hz while the title runs (`09-findings.md` §8).
 - Time to fault did not move when the console was moved to a colder room.
 
 ## Southbridge errlog (`errlog 00..1F` over UART, checksummed)
