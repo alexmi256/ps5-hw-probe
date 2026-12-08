@@ -1041,10 +1041,18 @@ does not explain those.
 ### 2.8 Power-targeted session (issue #50)
 
 **Status: new in #50; no hardware transcript yet.** This is not another memory
-test. It exists to load the console in the regime the crashing titles occupied
-(104–131 W) instead of the ~25 W every earlier payload ran at. The memory
-verifier still runs, but a clean result here is a statement about load, not new
-coverage of the address space.
+test. It exists to load the console in the regime the crashing titles occupy:
+about **197 W** by the 1 Hz recorder (`09-findings.md` §8), rather than the
+104-131 W that post-crash `metrics.prom` snapshots suggested. Every earlier
+payload ran at ~25 W. The memory verifier still runs, but a clean result here is
+a statement about load, not new coverage of the address space.
+
+The #50 payloads reached about **40 W**, a factor of five short of real load.
+That factor applies to these payloads, not to the project's current capability:
+the later Vulkan stress title reached **234-257 W** (`09-findings.md` §10).
+Power at the moment of a fault is only measured by `tools/fault-recorder.py`
+while the title runs; an exporter read after the title has exited is a
+post-mortem sample, not load.
 
 **What runs.** `vram-frame-soak` with `kernel=burn`: a dependent integer and FP
 loop with LDS and a strided global read/write walk per thread, repeated
@@ -1060,7 +1068,9 @@ reboot (section 1.3).
 
 **Profile.** `configs/vram-power-1h.conf` is 32 MiB, `kernel=burn`,
 `burn_iters=1000`, `present=0`, `queue_depth=2`, `seconds=3600`. It declares
-`target_watts=110`, which makes the harness print a warning before starting:
+`target_watts=110`, which makes the harness print a warning before starting.
+That 110 W target is below the ~197 W real load; a run at 110 W does not
+reproduce the title's regime.
 
 ```text
 vram-frame-burn-in.sh: WARNING: profile targets 110 W, above 90 W.
@@ -1088,15 +1098,19 @@ continues and is not failed for it. The final summary prints
 vram-frame-burn-in.sh: power_peak_w=112.680 power_mean_w=104.220 samples=60
 ```
 
-and the transcript copy under `captures/` gets a `power summary` line plus one
-`power ts=...` line per sample. The payload records `present=0` in its
-`config=` line and `kernel=burn` in its `shader=` and `summary` lines, so a
-transcript that says `present=1` or `kernel=fill` is not a power run.
+That ~104 W is the payload's own output in this example, not a title load
+measurement; do not compare it with the ~197 W real load. The transcript copy
+under `captures/` gets a `power summary` line plus one `power ts=...` line per
+sample. The payload records `present=0` in its `config=` line and `kernel=burn`
+in its `shader=` and `summary` lines, so a transcript that says `present=1` or
+`kernel=fill` is not a power run.
 
 **What a peak below 90 W means.** It is a finding about the load, not a
-hardware verdict. The synthetic load did not reach the regime the crashing
-titles occupied, so a clean result from it cannot be compared with their
-failures. Check, in this order:
+hardware verdict. The synthetic load did not reach the ~197 W real load, so a
+clean result from it cannot be compared with the crashing titles' failures. That
+~40 W ceiling is a factor of five below real load, but it is a property of these
+payloads, not a current project limit: the later Vulkan stress title reached
+234-257 W (`09-findings.md` §10). Check, in this order:
 
 1. `shader=kernel=burn` and `summary ... present=0 queue_depth=2` in the log.
    A `kernel=fill` run is the old 25 W test with a new label.
@@ -1124,12 +1138,18 @@ power measurement attached to a known workload.
 
 ### 2.9 Recording a real crash (issue #57)
 
-A payload cannot reach the regime where this console fails: the measured
-ceiling is about 40 W, while the crashing titles drew 104–131 W. The fault
-therefore has to be observed while a real title runs. `tools/fault-recorder.py`
-is the instrument for that. It is **read-only** — it scrapes the exporter on
-:9100 and reads the klog stream on :3232, and it never opens the loader, FTP, a
-block device, or another process — so it cannot interfere with a burn-in.
+A payload cannot reach the regime where this console fails: the #50 payload
+ceiling is about **40 W**, while real load at fault is about **197 W**
+(196.5-199.0 W, mean 197.6, in the first 1 Hz capture; 197-218 W across
+captures). That is a factor of five for the payloads, not a current project
+ceiling: the later Vulkan stress title reached 234-257 W (`09-findings.md`
+§10). The fault therefore has to be observed while a real title runs.
+`tools/fault-recorder.py` is the only correct instrument for load at the moment
+of a fault - a `ps5_power_watts` read after the title has exited is a
+post-mortem sample, not load. The recorder is **read-only** — it scrapes the
+exporter on :9100 and reads the klog stream on :3232, and it never opens the
+loader, FTP, a block device, or another process — so it cannot interfere with a
+burn-in.
 
 Start with the exporter and `klogsrv` already loaded, before launching the
 title. Both channels must be live before the crash; starting one afterwards
@@ -1206,8 +1226,9 @@ needs to be re-read with a different `--bracket` or `--trend-window`.
 **What a capture does not prove.** It does not prove the title crashed, does not
 prove the fault is hardware, and does not separate bad memory from address
 translation or a driver defect. It brackets the event in time and records what
-the exporter and klog could see. The first real capture goes into issue #57;
-until then `docs/09-findings.md` deliberately has an empty section for it.
+the exporter and klog could see. The recorded captures are summarised in
+`docs/09-findings.md` §8; the first one brackets a genuine `0xa0d0c005` fault at
+**196.5-199.0 W** (mean **197.6 W**) in the 10 s before it.
 
 ---
 
@@ -1351,7 +1372,10 @@ convert one hang into several by retrying (`02-architecture.md:219-224`).
    capture after the freeze and pretend it is the fault.
 5. **Save the exporter's last pre-fault sample** if it was running. The rail
    power collapse happens *after* the fault; it is the load disappearing, not
-   the cause (`01-evidence.md:79-85`; `06-investigation-log.md:104-117`).
+   the cause (`01-evidence.md:79-85`; `06-investigation-log.md:104-117`). A
+   sample pulled after the crash is a post-mortem value, not load; only the
+   1 Hz recorder running during the title measures load at the moment of a
+   fault.
 6. **Note the crash mode** if you can see it: a dialog and a live console is
    Mode A; a locked screen requiring the power button is Mode B
    (`01-evidence.md:8-14`). In Mode B the southbridge records the reset
