@@ -224,6 +224,11 @@ above 32 MiB; a refusal is recorded as a refusal, not clamped away. No run with
   announced in #38 has no result in the thread, and `08-runbook.md:848-851`
   records the long GPU soak as unrun. That is an evidence gap, not a hardware
   finding.
+- **A Linux install on the same console reaches what this list cannot.** With
+  `amdgpu` the GPU holds 10 GiB resident (5x the title heap), runs at its full
+  2.2 GHz clock, and exposes the VM fault latch for direct reading. The ceiling
+  described above is a limit of the payload method, not of the hardware. See
+  [`10-linux.md`](10-linux.md).
 
 ---
 
