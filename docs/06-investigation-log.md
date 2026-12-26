@@ -129,15 +129,21 @@ What the log contains, once read correctly:
 | `80800000` | kernel panic shutdown |
 | `C0020303` | APU not responding, trying init or reboot |
 | `80000009` | AC-in detect, unexpected power loss |
-| `80810001` | power sequence error (names GDDR6, APU, data line) |
+| `80810001` | power sequence error (names GDDR6, APU, data line) — with the timestamp decoded it follows an `80000009` power loss by one second |
 | `E0000004` | **invalid checksum on the command line — a framing error, not a fault** |
 
-Two readings that matter:
+Three readings that matter:
 
 1. **Before clearing:** 32 records dominated by `80C00140`, `80800000`,
    `C0020303` — consistent with repeated manual resets after Mode B freezes.
 2. **After clearing, during Mode A crashes:** the log stayed **empty**. No power
    event, no APU halt, no panic. The OS survived every one of those crashes.
+3. **Decode the timestamp field before reading power into the log.** The second
+   field is an EMC RTC timestamp (seconds since 2012-01-01). It puts `80810001`
+   (2026-11-28 22:11:12) one second after `80000009` (22:11:11) — a power cut
+   followed by the sequence error, not a spontaneous one — and dates every
+   `808E*` record in the Dec 10 capture to 2026-12-08, our own test day, so those
+   six triples are artefacts of the test sessions and not of the fault.
 
 **Eliminated:** power delivery and APU halt as the cause of the clean crashes.
 The console is not browning out; it is killing a title.

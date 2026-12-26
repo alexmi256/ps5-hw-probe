@@ -101,6 +101,22 @@ GPU's own writes read back correctly, not how long it can sustain traffic.
 That contrast is the strongest single result: the crashes are handled in
 software, so the southbridge never sees them. Power delivery did not glitch.
 
+- Each record's second field is an EMC RTC timestamp (seconds since 2012-01-01).
+  Decoding it dates the records: the `80810001` power-sequence error falls at
+  **2026-11-28 22:11:12, one second after** the `80000009` unexpected-power-loss
+  record at 22:11:11 — a power interruption followed by the sequence failure,
+  not a spontaneous hardware event. The `80800000` kernel panics recur across
+  months (Jun 7, Jun 8, Jun 19, Nov 27, Nov 28, Dec 7) and the `C0020303` failed
+  starts are dated Jun 7 and Aug 6; both predate this work.
+- A later capture (Dec 10) held six `808E9002` / `808E0109` / `808E0005`
+  triples, every one dated **2026-12-08** — the day of payload and Linux testing
+  — and none in the earlier history. They are artefacts of those sessions (the
+  EAP/SSD-CON link seeing an unexpected host handshake), not the fault.
+- Cross-checked against the community table at forterfix.com/ps5-uart (957 codes
+  against 471 in `data/emc-codes.json`): it annotates `80800000` as "kernel panic
+  shutdown (possibly some of GDDR6 RAM ICs faulty)" and `808E0005` as
+  "EAP_Fail (SSD_CON) - SIG1. Possibly TPM 2.0 related".
+
 ## Controls that eliminated the obvious
 
 | hypothesis | test | result |
